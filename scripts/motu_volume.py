@@ -263,18 +263,33 @@ def read_status() -> dict[str, Any]:
 
 
 def take_request() -> dict[str, Any] | None:
-    """Read and remove the pending UI request (switcher side)."""
+    """Claim and read the pending UI request (switcher side).
+
+    The request is first renamed to a private claim file in the same
+    directory, so a newer request the UI publishes while this one is being
+    read lands at REQUEST_PATH and is taken on the next call instead of being
+    deleted unread. Each claim has a fresh name and only that claim is
+    removed: a claim orphaned by a crash is never replayed.
+    """
+    claim = REQUEST_PATH.with_name(
+        f".{REQUEST_PATH.name}.claim.{os.getpid()}.{secrets.token_hex(4)}"
+    )
     try:
-        raw = REQUEST_PATH.read_text(encoding="utf-8")
+        os.replace(REQUEST_PATH, claim)
     except OSError:
         return None
     try:
-        REQUEST_PATH.unlink()
+        raw = claim.read_bytes()
     except OSError:
-        pass
+        return {"id": None}
+    finally:
+        try:
+            claim.unlink()
+        except OSError:
+            pass
     try:
-        request = json.loads(raw)
-    except ValueError:
+        request = json.loads(raw.decode("utf-8"))
+    except ValueError:  # JSONDecodeError and UnicodeDecodeError alike
         return {"id": None}
     return request if isinstance(request, dict) else {"id": None}
 
