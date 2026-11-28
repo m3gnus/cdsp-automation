@@ -495,6 +495,13 @@ HTML = r"""<!doctype html>
     .eq-map-axis { fill: var(--muted); font: 15px var(--mono); }
     .eq-map-side { fill: var(--faint); font: 13px var(--mono); letter-spacing: .05em; }
     .eq-map .eq-region { font-size: 13px; }
+    .eq-map-label { font-size: 16px; }
+    .eq-map-item.extra .eq-map-curve { stroke-dasharray: 5 4; opacity: .55; }
+    .eq-map-item.extra .eq-map-label { font-weight: 500; opacity: .75; }
+    .eq-map-item.extra:hover .eq-map-curve, .eq-map-item.extra.on .eq-map-curve { opacity: 1; }
+    .eq-map-hatch { fill: url(#eqMapHatch); }
+    .eq-map-hatch-line { stroke: var(--line); stroke-width: 2; }
+    .eq-map-hear { stroke: var(--faint); stroke-width: 1.5; }
     .eq-guide-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 2px; }
     .audio-kv { display: grid; gap: 14px; align-content: start; }
     .audio-state { font: 12px var(--mono); }
@@ -1035,29 +1042,53 @@ HTML = r"""<!doctype html>
        bell to try there, which the listener then moves by ear. Ranges and
        settings merge two independent reviews of common practice. */
     const EQ_REGIONS = [["Sub-bass",20,60],["Bass",60,250],["Low mids",250,500],["Mids",500,2000],["Presence",2000,6000],["Brilliance",6000,12000],["Air",12000,20000]];
+    /* chip:false entries appear only on the sound map; type picks a shelf
+       for broad tilts (drawn as a shelf on the map too). */
     const EQ_GUIDE = [
+      {id:"fat", label:"Fat / bassy", more:true, chip:false, lo:30, hi:80, freq:50, gain:-3, q:1,
+       tip:"Deep bass is overblown and swamps the rest. Common with subwoofers set too loud or speakers close to a wall."},
       {id:"boomy", label:"Boomy", more:true, lo:60, hi:150, freq:100, gain:-3, q:4,
        tip:"Usually a room resonance: one or two notes ring on. Sweep the band slowly through the range, stop where the boom is worst, and keep it narrow."},
+      {id:"rubbery", label:"Rubbery / slam", more:true, chip:false, lo:90, hi:160, freq:120, gain:-2, q:2,
+       tip:"Kick drums thump too hard and bass notes bounce. A little extra here is often liked (“slam”); too much sounds rubbery."},
+      {id:"thick", label:"Warm / thick", more:true, chip:false, lo:150, hi:300, freq:200, gain:-2, q:1.2,
+       tip:"Warmth turned into heaviness: voices sound chesty and the sound feels thick. Close to muddy."},
       {id:"muddy", label:"Muddy", more:true, lo:180, hi:400, freq:250, gain:-3, q:1.4,
        tip:"Bass and lower voices blur together. A gentle cut here often also cures “dull”."},
-      {id:"boxy", label:"Boxy", more:true, lo:350, hi:800, freq:500, gain:-2.5, q:1.8,
-       tip:"Sounds like it comes from inside a box or cabinet. Close to muddy; try both."},
-      {id:"honky", label:"Honky / nasal", more:true, lo:700, hi:1600, freq:1000, gain:-2.5, q:2,
+      {id:"boxy", label:"Boxy", more:true, lo:250, hi:500, freq:350, gain:-2.5, q:1.8,
+       tip:"Sounds like it comes from inside a box or cabinet, sometimes called cuppy. Close to muddy; try both."},
+      {id:"honky", label:"Honky", more:true, lo:500, hi:800, freq:630, gain:-2.5, q:2,
+       tip:"Horns and voices sound honking, as if through a megaphone."},
+      {id:"nasal", label:"Nasal", more:true, lo:800, hi:1300, freq:1000, gain:-2.5, q:2,
        tip:"Voices sound pinched, like through a cardboard tube or a telephone."},
+      {id:"forward", label:"Tinny / forward", more:true, chip:false, lo:1200, hi:2200, freq:1600, gain:-2, q:1.5,
+       tip:"Everything sounds pushed at you and small, like a cheap radio."},
       {id:"harsh", label:"Harsh", more:true, lo:2000, hi:5000, freq:3000, gain:-2, q:1.6,
        tip:"Glare and listening fatigue live here, lower than most people expect. Small cuts go a long way."},
-      {id:"piercing", label:"Piercing", more:true, lo:3500, hi:7000, freq:5000, gain:-2.5, q:2.5,
-       tip:"Sharp, metallic edge on cymbals and strings. Overlaps harsh: if this does little, try harsh."},
+      {id:"bright", label:"Bright", more:true, chip:false, type:"Highshelf", lo:4000, hi:20000, freq:5000, gain:-2, q:0.7,
+       tip:"The whole top end is tilted up: clear at first, then tiring. A gentle high shelf cut tames it without picking one note."},
       {id:"sibilant", label:"Sibilant", more:true, lo:5000, hi:9000, freq:6500, gain:-3, q:3,
        tip:"Hissing “s” and “sh” sounds. Often in the recording itself; a fixed cut dulls everything else, so keep it narrow and modest."},
+      {id:"piercing", label:"Piercing", more:true, lo:7000, hi:11000, freq:8500, gain:-2.5, q:2.5,
+       tip:"Sharp, metallic edge on cymbals and strings that stabs at the ear. If this does little, try harsh."},
+      {id:"tizzy", label:"Tizzy", more:true, chip:false, lo:10000, hi:16000, freq:12000, gain:-2, q:1.4,
+       tip:"Cymbals and hi-hats hiss and splash on top of the music, accentuated and artificial."},
+      {id:"bassshy", label:"Bass-shy", more:false, chip:false, type:"Lowshelf", lo:20, hi:100, freq:80, gain:3, q:0.7,
+       tip:"The deep bass rolls off: tight but lightweight. Small speakers cannot go low; a low shelf boost helps only if they can."},
       {id:"thin", label:"Thin", more:false, lo:80, hi:250, freq:150, gain:2, q:0.9,
        tip:"Lacks body and warmth. Too much 3–5 kHz sounds thin too, so try a harsh cut first."},
+      {id:"detached", label:"Detached bass", more:false, chip:false, lo:120, hi:220, freq:160, gain:2, q:1.4,
+       tip:"Bass and mids sound like separate speakers with a gap between them. Often a crossover or room dip."},
       {id:"hollow", label:"Hollow", more:false, lo:300, hi:800, freq:500, gain:2, q:1.2,
        tip:"Often a dip from speaker or room cancellation, which boosting cannot fill. If the boost barely helps, take it out again."},
+      {id:"clarity", label:"Lacks clarity", more:false, chip:false, lo:1500, hi:3000, freq:2000, gain:2, q:1.2,
+       tip:"Voices and instruments are there but blurred, like a thin veil over the sound."},
       {id:"dull", label:"Dull / laid back", more:false, lo:3000, hi:6000, freq:4000, gain:2, q:0.9,
-       tip:"Lacks presence and detail. Can also be too much low mids: try a muddy cut first."},
-      {id:"air", label:"No air", more:false, lo:10000, hi:16000, freq:12000, gain:2, q:0.7,
-       tip:"Cymbals lack shimmer and space. Subtle by nature; only audible if the speakers and your ears reach up there."},
+       tip:"Lacks presence and finesse. Can also be too much low mids: try a muddy cut first."},
+      {id:"treble", label:"Lacks treble", more:false, chip:false, lo:7000, hi:12000, freq:9000, gain:2, q:1,
+       tip:"Drum hits lack snap and cymbals sound distant."},
+      {id:"air", label:"No air", more:false, type:"Highshelf", lo:12000, hi:20000, freq:12000, gain:2, q:0.7,
+       tip:"No sparkle: cymbals lack shimmer and the room sounds small. Subtle by nature; only audible if the speakers and your ears reach up there."},
     ];
     const EQ_TRIAL_ID = "guide_trial";
     let eqGuideChip = null;
@@ -1081,62 +1112,79 @@ HTML = r"""<!doctype html>
         `<line class="eq-shade-edge" x1="${x0}" x2="${x0}" y1="${EQ_Y0}" y2="${EQ_Y1}"/><line class="eq-shade-edge" x1="${x1}" x2="${x1}" y1="${EQ_Y0}" y2="${EQ_Y1}"/>`;
     }
 
-    /* Sound map: every chip as a bell on the EQ plot's log axis, "too much"
+    /* Sound map: every guide entry on a 10 Hz–30 kHz log axis, "too much"
        above the line and "too little" below, so the whole vocabulary can be
-       scanned at once. Collapsed by default; drawn from EQ_GUIDE. */
+       scanned at once. Bells for narrow problems, shelves for broad tilts.
+       Collapsed by default; drawn from EQ_GUIDE. */
     function eqSoundMap() {
-      const W0 = EQ_X0, W1 = EQ_X1, MID = 150, AMP = 62, RULER = 300;
-      const shape = g => {
-        const c = Math.log(Math.sqrt(g.lo * g.hi)), half = Math.max(Math.log(g.hi / g.lo) / 2, .25), pts = [];
-        for (let i = 0; i <= 120; i++) {
-          const x = W0 + (W1 - W0) * i / 120, f = eqFreq(x), d = (Math.log(f) - c) / (half * .85);
-          pts.push(`${i ? "L" : "M"}${x.toFixed(1)},${(MID - (g.more ? 1 : -1) * AMP * Math.exp(-d * d)).toFixed(1)}`);
-        }
-        return pts.join(" ");
+      const W0 = EQ_X0, W1 = EQ_X1, AMP = 58, LANE = 21, F0 = 10, F1 = 30000;
+      const mx = f => W0 + Math.log(Math.max(F0, Math.min(F1, f)) / F0) / Math.log(F1 / F0) * (W1 - W0);
+      const mf = x => F0 * Math.pow(F1 / F0, (x - W0) / (W1 - W0));
+      const height = g => {
+        if (g.type === "Lowshelf") return f => 1 / (1 + Math.exp((Math.log(f) - Math.log(g.hi)) / .3));
+        if (g.type === "Highshelf") return f => 1 / (1 + Math.exp(-(Math.log(f) - Math.log(g.lo * 1.4)) / .3));
+        const c = Math.log(Math.sqrt(g.lo * g.hi)), half = Math.max(Math.log(g.hi / g.lo) / 2, .25) * .85;
+        return f => { const d = (Math.log(f) - c) / half; return Math.exp(-d * d); };
       };
-      // Stagger labels into rows so neighbours in the crowded treble never overlap.
-      const rows = {true: [], false: []};
-      const placed = EQ_GUIDE.map((g, i) => ({g, i, x: eqX(Math.sqrt(g.lo * g.hi))})).sort((a, b) => a.x - b.x).map(item => {
-        const w = item.g.label.length * 10.5 + 10, start = item.x - w / 2, lanes = rows[item.g.more];
-        let lane = lanes.findIndex(end => start > end); if (lane < 0) { lane = lanes.length; lanes.push(0); }
-        lanes[lane] = item.x + w / 2;
+      const anchor = g => g.type === "Lowshelf" ? Math.sqrt(F0 * 2 * g.hi) / 2 : g.type === "Highshelf" ? Math.sqrt(g.lo * F1) : Math.sqrt(g.lo * g.hi);
+      // Stagger labels into lanes so neighbours never overlap.
+      const lanes = {true: [], false: []};
+      const placed = EQ_GUIDE.map((g, i) => ({g, i, x: Math.min(W1 - 50, Math.max(W0 + 50, mx(anchor(g))))})).sort((p, q) => p.x - q.x).map(item => {
+        const w = item.g.label.length * 9 + 12, start = item.x - w / 2, row = lanes[item.g.more];
+        let lane = row.findIndex(end => start > end); if (lane < 0) { lane = row.length; row.push(0); }
+        row[lane] = item.x + w / 2;
         return {...item, lane};
       });
+      const MID = 14 + lanes.true.length * LANE + 8 + AMP;
+      const RULER = MID + AMP + 22 + lanes.false.length * LANE;
+      const H = RULER + 44 + 24 + 30;
       const items = placed.map(({g, i, x, lane}) => {
-        const color = EQ_COLORS[i % EQ_COLORS.length];
-        const peak = g.more ? MID - AMP : MID + AMP;
-        const y = g.more ? peak - 10 - lane * 22 : peak + 24 + lane * 22;
-        return `<g class="eq-map-item ${eqGuideChip === g.id ? "on" : ""}" data-eq-guide="${g.id}" role="button" tabindex="0" aria-label="${g.label}: ${g.more ? "too much" : "too little"} ${eqFmtHz(g.lo)} to ${eqFmtHz(g.hi)}">
-          <path class="eq-map-curve" stroke="${color}" d="${shape(g)}"/>
-          <text class="eq-map-label" x="${Math.min(W1 - 4, Math.max(W0 + 4, x))}" y="${y}" text-anchor="middle" fill="${color}">${g.label}</text></g>`;
+        const color = EQ_COLORS[i % EQ_COLORS.length], h = height(g), sign = g.more ? -1 : 1, pts = [];
+        for (let k = 0; k <= 160; k++) {
+          const px = W0 + (W1 - W0) * k / 160;
+          pts.push(`${k ? "L" : "M"}${px.toFixed(1)},${(MID + sign * AMP * h(mf(px))).toFixed(1)}`);
+        }
+        const y = g.more ? MID - AMP - 9 - lane * LANE : MID + AMP + 20 + lane * LANE;
+        return `<g class="eq-map-item ${g.chip === false ? "extra" : ""} ${eqGuideChip === g.id ? "on" : ""}" data-eq-guide="${g.id}" role="button" tabindex="0" aria-label="${g.label}: ${g.more ? "too much" : "too little"} ${eqFmtHz(g.lo)} to ${eqFmtHz(g.hi)}">
+          <path class="eq-map-curve" stroke="${color}" d="${pts.join(" ")}"/>
+          <text class="eq-map-label" x="${x}" y="${y}" text-anchor="middle" fill="${color}">${g.label}</text></g>`;
       }).join("");
-      const ticks = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].map(f =>
-        `<line class="eq-grid-line" x1="${eqX(f)}" x2="${eqX(f)}" y1="18" y2="${RULER - 6}"/><text class="eq-map-axis" x="${eqX(f)}" y="${RULER + 40}" text-anchor="middle">${f >= 1000 ? f / 1000 + "k" : f}</text>`).join("");
-      const ruler = EQ_REGIONS.map(([name, lo, hi], i) => {
-        const x0 = eqX(lo), x1 = eqX(hi), wide = x1 - x0 > name.length * 8.2 + 6;
-        return `<rect class="eq-region-bar ${i % 2 ? "alt" : ""}" x="${x0}" y="${RULER}" width="${x1 - x0}" height="20"/>` +
-          (wide ? `<text class="eq-region" x="${(x0 + x1) / 2}" y="${RULER + 14.5}" text-anchor="middle">${name}</text>` : "");
+      const ticks = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].map(f =>
+        `<line class="eq-grid-line" x1="${mx(f)}" x2="${mx(f)}" y1="8" y2="${RULER - 4}"/><text class="eq-map-axis" x="${mx(f)}" y="${RULER + 60}" text-anchor="middle">${f >= 1000 ? f / 1000 + "k" : f}</text>`).join("");
+      const tier = (regions, y, h) => regions.map(([name, lo, hi], i) => {
+        const x0 = mx(lo <= 20 ? F0 : lo), x1 = mx(hi >= 20000 ? F1 : hi), wide = x1 - x0 > name.length * 8.2 + 6;
+        return `<rect class="eq-region-bar ${i % 2 ? "alt" : ""}" x="${x0}" y="${y}" width="${x1 - x0}" height="${h}"/>` +
+          (wide ? `<text class="eq-region" x="${(x0 + x1) / 2}" y="${y + h - 5.5}" text-anchor="middle">${name}</text>` : "");
       }).join("");
+      const hatch = (lo, hi, label) => `<rect class="eq-map-hatch" x="${mx(lo)}" y="8" width="${mx(hi) - mx(lo)}" height="${RULER - 12}"><title>${label}</title></rect>`;
+      const hear0 = mx(20), hear1 = mx(16000), hy = RULER + 80;
       return `<details class="eq-map" ${eqMapOpen ? "open" : ""}><summary>Show the sound map</summary>
-        <svg viewBox="0 0 900 345" role="group" aria-label="Sound map: what too much or too little of each frequency range sounds like">
+        <svg viewBox="0 0 900 ${H}" role="group" aria-label="Sound map: what too much or too little of each frequency range sounds like">
+          <defs><pattern id="eqMapHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="8" class="eq-map-hatch-line"/></pattern></defs>
+          ${hatch(F0, 20, "Below hearing: felt rather than heard")}${hatch(20000, F1, "Above hearing")}
           ${ticks}<line class="eq-zero" x1="${W0}" x2="${W1}" y1="${MID}" y2="${MID}"/>
-          <text class="eq-map-side" x="${W0 - 6}" y="${MID - 44}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID - 29}" text-anchor="end">MUCH</text>
-          <text class="eq-map-side" x="${W0 - 6}" y="${MID + 40}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID + 55}" text-anchor="end">LITTLE</text>
-          ${items}${ruler}
+          <text class="eq-map-side" x="${W0 - 6}" y="${MID - 22}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID - 7}" text-anchor="end">MUCH</text>
+          <text class="eq-map-side" x="${W0 - 6}" y="${MID + 18}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID + 33}" text-anchor="end">LITTLE</text>
+          ${items}
+          ${tier([["Bass",10,250],["Mids",250,2000],["Treble",2000,30000]], RULER, 20)}
+          ${tier(EQ_REGIONS, RULER + 22, 20)}
+          <line class="eq-map-hear" x1="${hear0}" x2="${hear1}" y1="${hy}" y2="${hy}"/>
+          <line class="eq-map-hear" x1="${hear0}" x2="${hear0}" y1="${hy - 5}" y2="${hy + 5}"/><line class="eq-map-hear" x1="${hear1}" x2="${hear1}" y1="${hy - 5}" y2="${hy + 5}"/>
+          <text class="eq-map-side" x="${(hear0 + hear1) / 2}" y="${hy + 18}" text-anchor="middle">WHAT MOST ADULTS HEAR · ABOUT 20 HZ – 16 KHZ</text>
         </svg>
-        <div class="sub2">Tap a curve to pick that symptom. Ranges are where to look, not exact answers: rooms and recordings move them.</div></details>`;
+        <div class="sub2">Tap a curve to pick that symptom. Faded names are extra terms not in the buttons above. Ranges are where to look, not exact answers: rooms, recordings and listeners move them.</div></details>`;
     }
 
     function renderEqGuide() {
       const host = qs("#eqGuide"); if (!host || !audioState) return;
-      const chips = more => EQ_GUIDE.filter(g => g.more === more).map(g =>
+      const chips = more => EQ_GUIDE.filter(g => g.more === more && (g.chip !== false || eqGuideChip === g.id)).map(g =>
         `<button class="eq-chip ${eqGuideChip === g.id ? "on" : ""}" data-eq-guide="${g.id}" aria-pressed="${eqGuideChip === g.id}">${g.label}</button>`).join("");
       const g = eqGuideItem(), trial = eqTrialIndex(), full = trial < 0 && audioState.bands.length >= 16;
       let advice = "";
       if (g) {
         const sign = g.gain > 0 ? "+" : "−";
         advice = `<div class="eq-guide-advice">
-          <div><b>${g.label}</b> · ${eqFmtHz(g.lo)}–${eqFmtHz(g.hi)} · try ${g.gain > 0 ? "a boost" : "a cut"} of ${sign}${Math.abs(g.gain)} dB at ${eqFmtHz(g.freq)}, Q ${g.q}</div>
+          <div><b>${g.label}</b> · ${eqFmtHz(g.lo)}–${eqFmtHz(g.hi)} · try ${g.type ? (g.type === "Lowshelf" ? "a low shelf" : "a high shelf") : (g.gain > 0 ? "a boost" : "a cut")} of ${sign}${Math.abs(g.gain)} dB at ${eqFmtHz(g.freq)}, Q ${g.q}</div>
           <div class="sub2">${g.tip}</div>
           <div class="eq-guide-actions">
             <button class="btn sm" id="eqGuideTry" ${full ? "disabled" : ""}>${trial >= 0 ? "Move trial band here" : "Try it"}</button>
@@ -1172,10 +1220,10 @@ HTML = r"""<!doctype html>
         let i = eqTrialIndex();
         if (i < 0) {
           if (audioState.bands.length >= 16) { toast("A maximum of 16 EQ bands is supported."); return; }
-          audioState.bands.push({id: EQ_TRIAL_ID, enabled: true, type: "Peaking", freq: item.freq, gain: item.gain, q: item.q});
+          audioState.bands.push({id: EQ_TRIAL_ID, enabled: true, type: item.type || "Peaking", freq: item.freq, gain: item.gain, q: item.q});
           i = audioState.bands.length - 1;
         } else {
-          Object.assign(audioState.bands[i], {enabled: true, type: "Peaking", freq: item.freq, gain: item.gain, q: item.q});
+          Object.assign(audioState.bands[i], {enabled: true, type: item.type || "Peaking", freq: item.freq, gain: item.gain, q: item.q});
         }
         selectedEqBand = i; renderAudioEditor(); scheduleAudioSave();
       });
