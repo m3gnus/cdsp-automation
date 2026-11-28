@@ -484,6 +484,17 @@ HTML = r"""<!doctype html>
     .eq-chip:hover { border-color: var(--muted); }
     .eq-chip.on { border-color: var(--accent); color: var(--accent); }
     .eq-guide-advice { margin-top: 10px; display: grid; gap: 6px; }
+    .eq-map { margin-top: 10px; }
+    .eq-map > summary { cursor: pointer; color: var(--muted); font-size: 13px; list-style: revert; }
+    .eq-map svg { width: 100%; display: block; margin-top: 8px; }
+    .eq-map-curve { fill: none; stroke-width: 2; opacity: .8; }
+    .eq-map-item { cursor: pointer; }
+    .eq-map-item:hover .eq-map-curve, .eq-map-item.on .eq-map-curve { stroke-width: 3.4; opacity: 1; }
+    .eq-map-item.on .eq-map-label { font-weight: 800; text-decoration: underline; }
+    .eq-map-label { font: 600 19px var(--sans); }
+    .eq-map-axis { fill: var(--muted); font: 15px var(--mono); }
+    .eq-map-side { fill: var(--faint); font: 13px var(--mono); letter-spacing: .05em; }
+    .eq-map .eq-region { font-size: 13px; }
     .eq-guide-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 2px; }
     .audio-kv { display: grid; gap: 14px; align-content: start; }
     .audio-state { font: 12px var(--mono); }
@@ -1050,6 +1061,7 @@ HTML = r"""<!doctype html>
     ];
     const EQ_TRIAL_ID = "guide_trial";
     let eqGuideChip = null;
+    let eqMapOpen = false;
     const eqFmtHz = f => f >= 1000 ? `${+(f/1000).toFixed(1)} kHz` : `${Math.round(f)} Hz`;
     const eqGuideItem = () => EQ_GUIDE.find(g => g.id === eqGuideChip) || null;
     const eqTrialIndex = () => audioState ? audioState.bands.findIndex(b => b.id === EQ_TRIAL_ID) : -1;
@@ -1067,6 +1079,52 @@ HTML = r"""<!doctype html>
       const x0 = eqX(g.lo), x1 = eqX(g.hi);
       return `<rect class="eq-shade" x="${x0}" y="${EQ_Y0}" width="${x1 - x0}" height="${EQ_Y1 - EQ_Y0}"/>` +
         `<line class="eq-shade-edge" x1="${x0}" x2="${x0}" y1="${EQ_Y0}" y2="${EQ_Y1}"/><line class="eq-shade-edge" x1="${x1}" x2="${x1}" y1="${EQ_Y0}" y2="${EQ_Y1}"/>`;
+    }
+
+    /* Sound map: every chip as a bell on the EQ plot's log axis, "too much"
+       above the line and "too little" below, so the whole vocabulary can be
+       scanned at once. Collapsed by default; drawn from EQ_GUIDE. */
+    function eqSoundMap() {
+      const W0 = EQ_X0, W1 = EQ_X1, MID = 150, AMP = 62, RULER = 300;
+      const shape = g => {
+        const c = Math.log(Math.sqrt(g.lo * g.hi)), half = Math.max(Math.log(g.hi / g.lo) / 2, .25), pts = [];
+        for (let i = 0; i <= 120; i++) {
+          const x = W0 + (W1 - W0) * i / 120, f = eqFreq(x), d = (Math.log(f) - c) / (half * .85);
+          pts.push(`${i ? "L" : "M"}${x.toFixed(1)},${(MID - (g.more ? 1 : -1) * AMP * Math.exp(-d * d)).toFixed(1)}`);
+        }
+        return pts.join(" ");
+      };
+      // Stagger labels into rows so neighbours in the crowded treble never overlap.
+      const rows = {true: [], false: []};
+      const placed = EQ_GUIDE.map((g, i) => ({g, i, x: eqX(Math.sqrt(g.lo * g.hi))})).sort((a, b) => a.x - b.x).map(item => {
+        const w = item.g.label.length * 10.5 + 10, start = item.x - w / 2, lanes = rows[item.g.more];
+        let lane = lanes.findIndex(end => start > end); if (lane < 0) { lane = lanes.length; lanes.push(0); }
+        lanes[lane] = item.x + w / 2;
+        return {...item, lane};
+      });
+      const items = placed.map(({g, i, x, lane}) => {
+        const color = EQ_COLORS[i % EQ_COLORS.length];
+        const peak = g.more ? MID - AMP : MID + AMP;
+        const y = g.more ? peak - 10 - lane * 22 : peak + 24 + lane * 22;
+        return `<g class="eq-map-item ${eqGuideChip === g.id ? "on" : ""}" data-eq-guide="${g.id}" role="button" tabindex="0" aria-label="${g.label}: ${g.more ? "too much" : "too little"} ${eqFmtHz(g.lo)} to ${eqFmtHz(g.hi)}">
+          <path class="eq-map-curve" stroke="${color}" d="${shape(g)}"/>
+          <text class="eq-map-label" x="${Math.min(W1 - 4, Math.max(W0 + 4, x))}" y="${y}" text-anchor="middle" fill="${color}">${g.label}</text></g>`;
+      }).join("");
+      const ticks = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].map(f =>
+        `<line class="eq-grid-line" x1="${eqX(f)}" x2="${eqX(f)}" y1="18" y2="${RULER - 6}"/><text class="eq-map-axis" x="${eqX(f)}" y="${RULER + 40}" text-anchor="middle">${f >= 1000 ? f / 1000 + "k" : f}</text>`).join("");
+      const ruler = EQ_REGIONS.map(([name, lo, hi], i) => {
+        const x0 = eqX(lo), x1 = eqX(hi), wide = x1 - x0 > name.length * 8.2 + 6;
+        return `<rect class="eq-region-bar ${i % 2 ? "alt" : ""}" x="${x0}" y="${RULER}" width="${x1 - x0}" height="20"/>` +
+          (wide ? `<text class="eq-region" x="${(x0 + x1) / 2}" y="${RULER + 14.5}" text-anchor="middle">${name}</text>` : "");
+      }).join("");
+      return `<details class="eq-map" ${eqMapOpen ? "open" : ""}><summary>Show the sound map</summary>
+        <svg viewBox="0 0 900 345" role="group" aria-label="Sound map: what too much or too little of each frequency range sounds like">
+          ${ticks}<line class="eq-zero" x1="${W0}" x2="${W1}" y1="${MID}" y2="${MID}"/>
+          <text class="eq-map-side" x="${W0 - 6}" y="${MID - 44}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID - 29}" text-anchor="end">MUCH</text>
+          <text class="eq-map-side" x="${W0 - 6}" y="${MID + 40}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID + 55}" text-anchor="end">LITTLE</text>
+          ${items}${ruler}
+        </svg>
+        <div class="sub2">Tap a curve to pick that symptom. Ranges are where to look, not exact answers: rooms and recordings move them.</div></details>`;
     }
 
     function renderEqGuide() {
@@ -1099,11 +1157,15 @@ HTML = r"""<!doctype html>
         <div class="eq-guide-rows">
           <div class="eq-guide-row"><span>Too much</span>${chips(true)}</div>
           <div class="eq-guide-row"><span>Too little</span>${chips(false)}</div>
-        </div>${advice}${trialRow}
+        </div>${eqSoundMap()}${advice}${trialRow}
         <div class="sub2" style="margin-top:10px">Change one thing at a time and keep moves small (2–3 dB). Boosting is safe: automatic headroom lowers the level to match.</div>`;
-      qsa("[data-eq-guide]").forEach(el => el.addEventListener("click", () => {
-        eqGuideChip = eqGuideChip === el.dataset.eqGuide ? null : el.dataset.eqGuide; renderEqPlot(); renderEqGuide();
-      }));
+      const pick = id => { eqGuideChip = eqGuideChip === id ? null : id; renderEqPlot(); renderEqGuide(); };
+      qsa("[data-eq-guide]").forEach(el => {
+        el.addEventListener("click", () => pick(el.dataset.eqGuide));
+        el.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(el.dataset.eqGuide); } });
+      });
+      const map = host.querySelector(".eq-map");
+      if (map) map.addEventListener("toggle", () => { eqMapOpen = map.open; });
       const tryBtn = qs("#eqGuideTry");
       if (tryBtn) tryBtn.addEventListener("click", () => {
         const item = eqGuideItem(); if (!item) return;
