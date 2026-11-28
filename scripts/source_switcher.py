@@ -19,6 +19,7 @@ try:
 except ImportError:
     websocket = None
 
+import camilladsp as _camilladsp
 from camilladsp import CamillaClient
 from audio_eq import (
     FILTER_PREFIX,
@@ -2013,6 +2014,29 @@ def mute_for_startup_validation(cdsp: CamillaClient) -> bool:
     return restore_mute
 
 
+def latch_fault_mute(cdsp: CamillaClient) -> None:
+    """Mute and read it back; raise unless the engine reports muted."""
+    with audio_control_lock(AUDIO_CONTROL_LOCK_PATH):
+        cdsp.volume.set_main_mute(True)
+        if not bool(cdsp.volume.main_mute()):
+            raise RuntimeError("engine did not report mute after the request")
+
+
+def is_known_rejection(exc: BaseException) -> bool:
+    """A config/profile rejection the engine (or this switcher) answered.
+
+    These leave the CamillaDSP connection intact.  Anything else that escapes
+    the loop -- a lost or broken websocket, a garbled reply, a failed connect
+    -- is treated as a transport or protocol failure and the client is
+    discarded, since a broken client can keep reporting ``is_connected()``.
+    """
+    camilla_error = getattr(_camilladsp, "CamillaError", None)
+    known: tuple[type, ...] = (ValueError, FileNotFoundError, RuntimeError)
+    if isinstance(camilla_error, type):
+        known += (camilla_error,)
+    return isinstance(exc, known)
+
+
 def _apply_speaker_transition(
     cdsp,
     *,
@@ -2095,14 +2119,27 @@ def main() -> int:
     # The listener's mute state from before the switcher first muted an engine
     # it has not applied a config to; the next successful apply puts it back.
     restore_mute: bool | None = None
+    # Set by any fault that escapes a pass, separately from the listener's
+    # saved state: until a config is verified applied again the engine must
+    # be muted -- on this connection or a new one -- and that apply leaves it
+    # muted.  Clearing it never unmutes; the listener does that.
+    fault_muted = False
+    # Whether the current connection has read back the mute the latch needs.
+    fault_mute_verified = False
     startup_configs_validated = False
     recovery = ConfigRecoveryGuard()
     failed_transition = FailedTransitionLatch()
 
     def applied_ok() -> None:
-        nonlocal applied, restore_mute
+        nonlocal applied, restore_mute, fault_muted
         applied = True
         restore_mute = None
+        fault_muted = False
+
+    def mute_after_apply() -> bool | None:
+        # A fault since the last verified apply overrides the saved listener
+        # state: recovery must not bring sound back unattended.
+        return True if fault_muted else restore_mute
 
     def remember_volumes() -> bool:
         # Only a config this connection applied has levels worth keeping: an
@@ -2112,6 +2149,8 @@ def main() -> int:
     next_volume_record = 0.0
 
     while True:
+        # A fault while (re)connecting always discards the client.
+        connecting = True
         try:
             if not cdsp.is_connected():
                 cdsp.connect()
@@ -2119,8 +2158,16 @@ def main() -> int:
                 # applied belonged to the connection that just ended.
                 applied = False
                 restore_mute = None
+                fault_mute_verified = False
                 startup_configs_validated = False
                 print("Connected to CamillaDSP", flush=True)
+            connecting = False
+
+            if fault_muted and not fault_mute_verified:
+                # Nothing -- recovery, validation, re-apply -- runs on an engine
+                # that has not confirmed the fault mute, a fresh one included.
+                latch_fault_mute(cdsp)
+                fault_mute_verified = True
 
             if not applied and restore_mute is None:
                 # Mute before anything else, recovery included, and remember
@@ -2167,7 +2214,10 @@ def main() -> int:
                     selection_revision=selection["revision"],
                 )
                 apply_config(
-                    cdsp, target["path"], target=target, restore_mute=restore_mute
+                    cdsp,
+                    target["path"],
+                    target=target,
+                    restore_mute=mute_after_apply(),
                 )
                 applied_ok()
                 time.sleep(CHECK_INTERVAL)
@@ -2203,7 +2253,7 @@ def main() -> int:
                         current_speaker=current_speaker,
                         current_source=current_source,
                         current_config=current_config,
-                        restore_mute=restore_mute,
+                        restore_mute=mute_after_apply(),
                         remember_volumes=remember_volumes(),
                     )
                 except Exception:
@@ -2427,7 +2477,7 @@ def main() -> int:
                         cdsp,
                         target["path"],
                         target=target,
-                        restore_mute=restore_mute,
+                        restore_mute=mute_after_apply(),
                         remember_volumes=remember_volumes(),
                     )
                     applied_ok()
@@ -2472,7 +2522,7 @@ def main() -> int:
                     target["path"],
                     settle_time=1.5 if decision.source == "gadget" else SETTLE_TIME,
                     target=target,
-                    restore_mute=restore_mute,
+                    restore_mute=mute_after_apply(),
                     remember_volumes=remember_volumes(),
                 )
                 applied_ok()
@@ -2488,9 +2538,24 @@ def main() -> int:
 
         except Exception as exc:
             # An unhandled fault leaves the engine unverified from here on:
-            # mute and re-apply before the listener's mute state comes back.
+            # latch muted and re-apply; that apply leaves the engine muted.
             applied = False
             startup_configs_validated = False
+            fault_muted = True
+            fault_mute_verified = False
+            try:
+                with audio_control_lock(AUDIO_CONTROL_LOCK_PATH):
+                    cdsp.volume.set_main_mute(True)
+            except Exception:
+                pass
+            if connecting or not is_known_rejection(exc):
+                # A broken client may still report connected: drop it so the
+                # next pass opens a fresh connection (and mutes it first).
+                try:
+                    cdsp.disconnect()
+                except Exception:
+                    pass
+                cdsp = CamillaClient(CAMILLA_IP, CAMILLA_PORT)
             # Throttle identical errors to once per 30s. A CamillaDSP outage
             # otherwise floods the journal (~430 lines/incident observed) and
             # wears the SD card; a newly-changed error still logs immediately.
