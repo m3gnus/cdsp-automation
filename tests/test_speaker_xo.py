@@ -23,10 +23,12 @@ def test_parametric_crossover_compiles_flat_and_widens_program() -> None:
             capture_base(channels), profile, state, source_id=source
         )
         assert config["mixers"]["spk_partymeh_ways"]["channels"]["in"] == channels
-        assert config["pipeline"][-1] == {
+        # The output headroom step is the only thing after the output mixer.
+        assert config["pipeline"][-2] == {
             "type": "Mixer",
             "name": "spk_partymeh_output",
         }
+        assert config["pipeline"][-1]["description"] == audio_eq.HEADROOM_DESCRIPTION
         assert config["devices"]["volume_limit"] == -10.0
 
     # The acoustic sum of the LR24 ways must stay flat through both

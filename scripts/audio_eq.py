@@ -19,6 +19,9 @@ from eq_headroom import chain_peak
 STATE_VERSION = 3
 FILTER_PREFIX = "cdsp_ui_eq_"
 PIPELINE_DESCRIPTION = "CDSP user EQ (owned by source switcher)"
+# The preamp is its own last step across every playback channel, so it covers
+# every path eq_headroom measures, not only the program channels the EQ is on.
+HEADROOM_DESCRIPTION = "CDSP output headroom (owned by source switcher)"
 GAIN_FILTER_TYPES = {"Peaking", "Lowshelf", "Highshelf"}
 ALLOWED_TYPES = GAIN_FILTER_TYPES | {"Lowpass", "Highpass", "Bandpass", "Notch"}
 MAX_BANDS = 16
@@ -475,7 +478,7 @@ def _strip_overlay(config: dict[str, Any]) -> dict[str, Any]:
     pipeline: list[dict[str, Any]] = []
     for original in updated.get("pipeline", []):
         step = copy.deepcopy(original)
-        if step.get("description") == PIPELINE_DESCRIPTION:
+        if step.get("description") in (PIPELINE_DESCRIPTION, HEADROOM_DESCRIPTION):
             continue
         names = step.get("names")
         if isinstance(names, list):
@@ -490,6 +493,19 @@ def _strip_overlay(config: dict[str, Any]) -> dict[str, Any]:
         pipeline.append(step)
     updated["pipeline"] = pipeline
     return updated
+
+
+def _output_channels(config: dict[str, Any]) -> int:
+    """Channels leaving the pipeline: the last live mixer's outputs, else capture."""
+    count = int((config.get("devices") or {}).get("capture", {}).get("channels") or 2)
+    mixers = config.get("mixers") or {}
+    for step in config.get("pipeline") or []:
+        if isinstance(step, dict) and step.get("type") == "Mixer" and not step.get("bypassed"):
+            mixer = mixers.get(step.get("name"))
+            out = ((mixer or {}).get("channels") or {}).get("out") if isinstance(mixer, dict) else None
+            if isinstance(out, int) and not isinstance(out, bool) and out > 0:
+                count = out
+    return count
 
 
 def _program_channels(
@@ -596,8 +612,6 @@ def apply_audio_overlay(
             },
         }
         names.append(name)
-    # The preamp goes straight after loudness, ahead of the bands.
-    preamp_at = len(names)
 
     for index, band in enumerate(state["bands"], start=1):
         if not state["enabled"]:
@@ -646,9 +660,15 @@ def apply_audio_overlay(
     if abs(preamp) >= 0.0001:
         name = f"{FILTER_PREFIX}preamp"
         filters[name] = {"type": "Gain", "parameters": {"gain": preamp, "scale": "dB"}}
-        names.insert(preamp_at, name)
-        if len(names) == 1:
-            pipeline.insert(insert_at, step)
+        pipeline.append(
+            {
+                "type": "Filter",
+                "channels": list(range(_output_channels(updated))),
+                "names": [name],
+                "description": HEADROOM_DESCRIPTION,
+                "bypassed": False,
+            }
+        )
     if report is not None:
         report.clear()
         report.update(

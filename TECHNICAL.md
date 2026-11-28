@@ -138,8 +138,10 @@ one (`parameter_change_is_crossfaded` asserts the output does not step).
 
 ### Automatic EQ headroom
 
-The user-EQ preamp (`cdsp_ui_eq_preamp`, a Gain right after loudness in the
-overlay step) is sized from the whole chain, not from the user bands alone.
+The user-EQ preamp (`cdsp_ui_eq_preamp`) is sized from the whole chain, not
+from the user bands alone. It is its own last pipeline step ("CDSP output
+headroom") across every output channel, so it covers every path the peak is
+measured on, including outputs the program-channel EQ never touches.
 `eq_headroom.chain_peak()` walks the final config as signal paths, from each
 capture channel through every Filter step and mixer row to each output, so
 speaker-profile correction and crossover filters count on the outputs they
@@ -158,7 +160,14 @@ engine's coefficients exactly. The preamp is then
   fader + loudness ≤ 0 dB at every frequency, so the worst case is fader
   0 dB, where loudness is flat.
 - **Reported instead of guessed:** Conv files, processors and unsupported
-  subtypes are listed in the EQ status as "not counted".
+  subtypes are listed in the EQ status, which then calls the figure a
+  partial estimate: those stages can still push the output past full scale.
+
+This is an estimate of the steady-tone peak, not a sample-peak guarantee: a
+magnitude response does not bound every waveform (a filter's impulse response
+can briefly exceed it), and summed mixer inputs are not modelled for phase.
+A strict guarantee would need a much more cautious bound or a final limiter,
+and both cost level.
 
 The margin (default 1 dB, 0–6) covers what a magnitude response cannot show:
 steep-filter overshoot on transients and inter-sample peaks that the resampler

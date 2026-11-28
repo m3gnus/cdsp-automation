@@ -560,6 +560,13 @@ HTML = r"""<!doctype html>
     .eq-map-item.extra .eq-map-label { font-weight: 500; opacity: .75; }
     .eq-map-item.extra:hover .eq-map-curve, .eq-map-item.extra.on .eq-map-curve { opacity: 1; }
     .eq-map-hatch { fill: url(#eqMapHatch); }
+    /* On a phone the 900-unit map would shrink its labels to ~6 px: keep a
+       readable minimum width and let it scroll sideways instead. */
+    .eq-map-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .eq-map-scroll svg { min-width: 640px; }
+    .eq-map-item:focus-visible { outline: none; }
+    .eq-map-item:focus-visible .eq-map-curve { stroke-width: 3.4; opacity: 1; }
+    .eq-map-item:focus-visible .eq-map-label { text-decoration: underline; }
     .eq-map-hatch-line { stroke: var(--line); stroke-width: 2; }
     .eq-map-hear { stroke: var(--faint); stroke-width: 1.5; }
     .eq-guide-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 2px; }
@@ -1122,7 +1129,7 @@ HTML = r"""<!doctype html>
       {id:"fat", label:"Fat / bassy", more:true, chip:false, lo:30, hi:80, freq:50, gain:-3, q:1,
        tip:"Deep bass is overblown and swamps the rest. Common with subwoofers set too loud or speakers close to a wall."},
       {id:"boomy", label:"Boomy", more:true, lo:60, hi:150, freq:100, gain:-3, q:4,
-       tip:"Usually a room resonance: one or two notes ring on. Sweep the band slowly through the range, stop where the boom is worst, and keep it narrow."},
+       tip:"Usually a room resonance: one or two notes ring on. Sweep the cut slowly through the range, stop where the boom drops away most, and keep it narrow."},
       {id:"rubbery", label:"Rubbery / slam", more:true, chip:false, lo:90, hi:160, freq:120, gain:-2, q:2,
        tip:"Kick drums thump too hard and bass notes bounce. A little extra here is often liked (“slam”); too much sounds rubbery."},
       {id:"thick", label:"Warm / thick", more:true, chip:false, lo:150, hi:300, freq:200, gain:-2, q:1.2,
@@ -1136,7 +1143,7 @@ HTML = r"""<!doctype html>
       {id:"nasal", label:"Nasal", more:true, lo:800, hi:1300, freq:1000, gain:-2.5, q:2,
        tip:"Voices sound pinched, like through a cardboard tube or a telephone."},
       {id:"forward", label:"Tinny / forward", more:true, chip:false, lo:1200, hi:2200, freq:1600, gain:-2, q:1.5,
-       tip:"Everything sounds pushed at you and small, like a cheap radio."},
+       tip:"Everything sounds pushed at you and small, like a cheap radio. Can also be missing bass and body: if a cut here does little, try the thin boost instead."},
       {id:"harsh", label:"Harsh", more:true, lo:2000, hi:5000, freq:3000, gain:-2, q:1.6,
        tip:"Glare and listening fatigue live here, lower than most people expect. Small cuts go a long way."},
       {id:"bright", label:"Bright", more:true, chip:false, type:"Highshelf", lo:4000, hi:20000, freq:5000, gain:-2, q:0.7,
@@ -1144,7 +1151,7 @@ HTML = r"""<!doctype html>
       {id:"sibilant", label:"Sibilant", more:true, lo:5000, hi:9000, freq:6500, gain:-3, q:3,
        tip:"Hissing “s” and “sh” sounds. Often in the recording itself; a fixed cut dulls everything else, so keep it narrow and modest."},
       {id:"piercing", label:"Piercing", more:true, lo:7000, hi:11000, freq:8500, gain:-2.5, q:2.5,
-       tip:"Sharp, metallic edge on cymbals and strings that stabs at the ear. If this does little, try harsh."},
+       tip:"Sharp, metallic edge on cymbals and strings that stabs at the ear. Not confined to this range: if this does little, try harsh or sibilant."},
       {id:"tizzy", label:"Tizzy", more:true, chip:false, lo:10000, hi:16000, freq:12000, gain:-2, q:1.4,
        tip:"Cymbals and hi-hats hiss and splash on top of the music, accentuated and artificial."},
       {id:"bassshy", label:"Bass-shy", more:false, chip:false, type:"Lowshelf", lo:20, hi:100, freq:80, gain:3, q:0.7,
@@ -1152,9 +1159,9 @@ HTML = r"""<!doctype html>
       {id:"thin", label:"Thin", more:false, lo:80, hi:250, freq:150, gain:2, q:0.9,
        tip:"Lacks body and warmth. Too much 3–5 kHz sounds thin too, so try a harsh cut first."},
       {id:"detached", label:"Detached bass", more:false, chip:false, lo:120, hi:220, freq:160, gain:2, q:1.4,
-       tip:"Bass and mids sound like separate speakers with a gap between them. Often a crossover or room dip."},
+       tip:"Bass and mids sound like separate speakers with a gap between them. Check crossover polarity and delay, and listen from another seat, before boosting: a cancellation dip does not fill in."},
       {id:"hollow", label:"Hollow", more:false, lo:300, hi:800, freq:500, gain:2, q:1.2,
-       tip:"Often a dip from speaker or room cancellation, which boosting cannot fill. If the boost barely helps, take it out again."},
+       tip:"Often a dip from speaker or room cancellation, which boosting cannot fill. Check speaker placement, polarity and delay first, and listen from another seat; if the boost barely helps, take it out again."},
       {id:"clarity", label:"Lacks clarity", more:false, chip:false, lo:1500, hi:3000, freq:2000, gain:2, q:1.2,
        tip:"Voices and instruments are there but blurred, like a thin veil over the sound."},
       {id:"dull", label:"Dull / laid back", more:false, lo:3000, hi:6000, freq:4000, gain:2, q:0.9,
@@ -1170,6 +1177,26 @@ HTML = r"""<!doctype html>
     const eqFmtHz = f => f >= 1000 ? `${+(f/1000).toFixed(1)} kHz` : `${Math.round(f)} Hz`;
     const eqGuideItem = () => EQ_GUIDE.find(g => g.id === eqGuideChip) || null;
     const eqTrialIndex = () => audioState ? audioState.bands.findIndex(b => b.id === EQ_TRIAL_ID) : -1;
+    // A fresh band id that no existing band (imported ones included) uses.
+    function eqNewBandId() {
+      const used = new Set((audioState ? audioState.bands : []).map(b => b.id));
+      let id; do { id = `band_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`; } while (used.has(id));
+      return id;
+    }
+    // Remove a band and keep selection and plot solo on the same bands.
+    function eqRemoveBand(i) {
+      audioState.bands.splice(i, 1);
+      const shift = v => v == null ? v : v === i ? null : v > i ? v - 1 : v;
+      eqSoloBand = shift(eqSoloBand); selectedEqBand = shift(selectedEqBand);
+    }
+    function eqTrialSummary(b, trial) {
+      return `Trial band ${trial + 1}: ${b.type} ${eqFmtHz(b.freq)}${eqSupportsGain(b) ? ` ${b.gain > 0 ? "+" : ""}${b.gain} dB` : ""}, Q ${b.q}${b.enabled ? "" : " (bypassed)"}.`;
+    }
+    // Keep the guide's trial line in step with drags and typed edits.
+    function eqSyncTrialSummary() {
+      const el = qs("#eqTrialSummary"), trial = eqTrialIndex();
+      if (el && trial >= 0) el.textContent = eqTrialSummary(audioState.bands[trial], trial);
+    }
 
     function eqRegionStrip() {
       return EQ_REGIONS.map(([name, lo, hi], i) => {
@@ -1212,6 +1239,8 @@ HTML = r"""<!doctype html>
       const MID = 14 + lanes.true.length * LANE + 8 + AMP;
       const RULER = MID + AMP + 22 + lanes.false.length * LANE;
       const H = RULER + 44 + 24 + 30;
+      // The picked curve is drawn last, so it sits on top of its neighbours.
+      placed.sort((p, q) => (p.g.id === eqGuideChip) - (q.g.id === eqGuideChip));
       const items = placed.map(({g, i, x, lane}) => {
         const color = EQ_COLORS[i % EQ_COLORS.length], h = height(g), sign = g.more ? -1 : 1, pts = [];
         for (let k = 0; k <= 160; k++) {
@@ -1219,34 +1248,34 @@ HTML = r"""<!doctype html>
           pts.push(`${k ? "L" : "M"}${px.toFixed(1)},${(MID + sign * AMP * h(mf(px))).toFixed(1)}`);
         }
         const y = g.more ? MID - AMP - 9 - lane * LANE : MID + AMP + 20 + lane * LANE;
-        return `<g class="eq-map-item ${g.chip === false ? "extra" : ""} ${eqGuideChip === g.id ? "on" : ""}" data-eq-guide="${g.id}" role="button" tabindex="0" aria-label="${g.label}: ${g.more ? "too much" : "too little"} ${eqFmtHz(g.lo)} to ${eqFmtHz(g.hi)}">
+        return `<g class="eq-map-item ${g.chip === false ? "extra" : ""} ${eqGuideChip === g.id ? "on" : ""}" data-eq-guide="${g.id}" role="button" tabindex="0" aria-pressed="${eqGuideChip === g.id}" aria-label="${g.label}: ${g.more ? "too much" : "too little"} ${eqFmtHz(g.lo)} to ${eqFmtHz(g.hi)}">
           <path class="eq-map-curve" stroke="${color}" d="${pts.join(" ")}"/>
           <text class="eq-map-label" x="${x}" y="${y}" text-anchor="middle" fill="${color}">${g.label}</text></g>`;
       }).join("");
-      const ticks = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].map(f =>
-        `<line class="eq-grid-line" x1="${mx(f)}" x2="${mx(f)}" y1="8" y2="${RULER - 4}"/><text class="eq-map-axis" x="${mx(f)}" y="${RULER + 60}" text-anchor="middle">${f >= 1000 ? f / 1000 + "k" : f}</text>`).join("");
+      const ticks = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 30000].map(f =>
+        `<line class="eq-grid-line" x1="${mx(f)}" x2="${mx(f)}" y1="8" y2="${RULER - 4}"/><text class="eq-map-axis" x="${mx(f)}" y="${RULER + 60}" text-anchor="${f === F1 ? "end" : "middle"}">${f >= 1000 ? f / 1000 + "k" : f}</text>`).join("");
       const tier = (regions, y, h) => regions.map(([name, lo, hi], i) => {
-        const x0 = mx(lo <= 20 ? F0 : lo), x1 = mx(hi >= 20000 ? F1 : hi), wide = x1 - x0 > name.length * 8.2 + 6;
+        const x0 = mx(lo), x1 = mx(hi), wide = x1 - x0 > name.length * 8.2 + 6;
         return `<rect class="eq-region-bar ${i % 2 ? "alt" : ""}" x="${x0}" y="${y}" width="${x1 - x0}" height="${h}"/>` +
           (wide ? `<text class="eq-region" x="${(x0 + x1) / 2}" y="${y + h - 5.5}" text-anchor="middle">${name}</text>` : "");
       }).join("");
       const hatch = (lo, hi, label) => `<rect class="eq-map-hatch" x="${mx(lo)}" y="8" width="${mx(hi) - mx(lo)}" height="${RULER - 12}"><title>${label}</title></rect>`;
       const hear0 = mx(20), hear1 = mx(16000), hy = RULER + 80;
       return `<details class="eq-map" ${eqMapOpen ? "open" : ""}><summary>Show the sound map</summary>
-        <svg viewBox="0 0 900 ${H}" role="group" aria-label="Sound map: what too much or too little of each frequency range sounds like">
+        <div class="eq-map-scroll"><svg viewBox="0 0 900 ${H}" role="group" aria-label="Sound map: what too much or too little of each frequency range sounds like">
           <defs><pattern id="eqMapHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="8" class="eq-map-hatch-line"/></pattern></defs>
           ${hatch(F0, 20, "Below hearing: felt rather than heard")}${hatch(20000, F1, "Above hearing")}
           ${ticks}<line class="eq-zero" x1="${W0}" x2="${W1}" y1="${MID}" y2="${MID}"/>
           <text class="eq-map-side" x="${W0 - 6}" y="${MID - 22}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID - 7}" text-anchor="end">MUCH</text>
           <text class="eq-map-side" x="${W0 - 6}" y="${MID + 18}" text-anchor="end">TOO</text><text class="eq-map-side" x="${W0 - 6}" y="${MID + 33}" text-anchor="end">LITTLE</text>
           ${items}
-          ${tier([["Bass",10,250],["Mids",250,2000],["Treble",2000,30000]], RULER, 20)}
+          ${tier([["Bass",20,250],["Mids",250,2000],["Treble",2000,20000]], RULER, 20)}
           ${tier(EQ_REGIONS, RULER + 22, 20)}
           <line class="eq-map-hear" x1="${hear0}" x2="${hear1}" y1="${hy}" y2="${hy}"/>
           <line class="eq-map-hear" x1="${hear0}" x2="${hear0}" y1="${hy - 5}" y2="${hy + 5}"/><line class="eq-map-hear" x1="${hear1}" x2="${hear1}" y1="${hy - 5}" y2="${hy + 5}"/>
-          <text class="eq-map-side" x="${(hear0 + hear1) / 2}" y="${hy + 18}" text-anchor="middle">WHAT MOST ADULTS HEAR · ABOUT 20 HZ – 16 KHZ</text>
-        </svg>
-        <div class="sub2">Tap a curve to pick that symptom. Faded names are extra terms not in the buttons above. Ranges are where to look, not exact answers: rooms, recordings and listeners move them.</div></details>`;
+          <text class="eq-map-side" x="${(hear0 + hear1) / 2}" y="${hy + 18}" text-anchor="middle">ROUGHLY WHAT MOST ADULTS HEAR · 20 HZ – 16 KHZ, VARIES WITH AGE</text>
+        </svg></div>
+        <div class="sub2">Tap a curve to pick that symptom; on a phone, swipe the map sideways. Faded names are extra terms not in the buttons above. The shapes mark symptom ranges, not the correction itself. They are where to look, not exact answers: rooms, recordings and listeners move them.</div></details>`;
     }
 
     function renderEqGuide() {
@@ -1268,7 +1297,7 @@ HTML = r"""<!doctype html>
       let trialRow = "";
       if (trial >= 0) {
         const b = audioState.bands[trial];
-        trialRow = `<div class="eq-guide-advice"><div class="sub2">Trial band ${trial + 1}: ${b.type} ${eqFmtHz(b.freq)}${eqSupportsGain(b) ? ` ${b.gain > 0 ? "+" : ""}${b.gain} dB` : ""}, Q ${b.q}. Drag it on the plot until it sounds right, and switch it off and on to compare.</div>
+        trialRow = `<div class="eq-guide-advice"><div class="sub2"><span id="eqTrialSummary">${eqTrialSummary(b, trial)}</span> Drag it on the plot until it sounds right, and switch it off and on to compare.${eqSupportsGain(b) && b.gain > 0 && audioState.auto_headroom ? " Automatic headroom follows the boost, so bypassing also raises the overall level a little: listen for tone, not loudness." : ""}${audioState.enabled ? "" : " <span class=\"warn\">The EQ is switched off, so the trial is not audible.</span>"}</div>
           <div class="eq-guide-actions">
             <button class="btn sm ghost" id="eqGuideCompare">${b.enabled ? "Bypass to compare" : "Turn back on"}</button>
             <button class="btn sm" id="eqGuideKeep">Keep</button>
@@ -1280,7 +1309,7 @@ HTML = r"""<!doctype html>
           <div class="eq-guide-row"><span>Too much</span>${chips(true)}</div>
           <div class="eq-guide-row"><span>Too little</span>${chips(false)}</div>
         </div>${eqSoundMap()}${advice}${trialRow}
-        <div class="sub2" style="margin-top:10px">Change one thing at a time and keep moves small (2–3 dB). Boosting is safe: automatic headroom lowers the level to match.</div>`;
+        <div class="sub2" style="margin-top:10px">Change one thing at a time and keep moves small (2–3 dB). Boosts use headroom: automatic headroom turns the level down to match, so a boost never clips digitally, but big bass boosts still work the woofers and amplifier harder.</div>`;
       const pick = id => { eqGuideChip = eqGuideChip === id ? null : id; renderEqPlot(); renderEqGuide(); };
       qsa("[data-eq-guide]").forEach(el => {
         el.addEventListener("click", () => pick(el.dataset.eqGuide));
@@ -1299,7 +1328,7 @@ HTML = r"""<!doctype html>
         } else {
           Object.assign(audioState.bands[i], {enabled: true, type: item.type || "Peaking", freq: item.freq, gain: item.gain, q: item.q});
         }
-        selectedEqBand = i; renderAudioEditor(); scheduleAudioSave();
+        selectedEqBand = i; eqSoloBand = null; renderAudioEditor(); scheduleAudioSave();
       });
       const cmp = qs("#eqGuideCompare");
       if (cmp) cmp.addEventListener("click", () => {
@@ -1309,19 +1338,18 @@ HTML = r"""<!doctype html>
       const keep = qs("#eqGuideKeep");
       if (keep) keep.addEventListener("click", () => {
         const b = audioState.bands[eqTrialIndex()]; if (!b) return;
-        b.id = `band_${Date.now().toString(36)}`; eqGuideChip = null; renderAudioEditor(); scheduleAudioSave();
+        // Keeping a bypassed trial switches it on: keeping means "I want this".
+        b.id = eqNewBandId(); b.enabled = true; eqGuideChip = null; renderAudioEditor(); scheduleAudioSave();
       });
       const discard = qs("#eqGuideDiscard");
       if (discard) discard.addEventListener("click", () => {
         const i = eqTrialIndex(); if (i < 0) return;
-        audioState.bands.splice(i, 1);
-        if (eqSoloBand === i) eqSoloBand = null; else if (eqSoloBand > i) eqSoloBand--;
-        if (selectedEqBand != null && selectedEqBand >= audioState.bands.length) selectedEqBand = audioState.bands.length - 1;
-        renderAudioEditor(); scheduleAudioSave();
+        eqRemoveBand(i); renderAudioEditor(); scheduleAudioSave();
       });
     }
 
     function syncEqBandInputs(index) {
+      eqSyncTrialSummary();
       const band = audioState.bands[index];
       qsa(`[data-eq-index="${index}"]`).forEach(el => {
         const key=el.dataset.eqKey; if (document.activeElement !== el && key in band) el.value=band[key];
@@ -1336,12 +1364,17 @@ HTML = r"""<!doctype html>
         <label>Frequency<input data-eq-index="${i}" data-eq-key="freq" type="number" min="20" max="20000" step="1" value="${b.freq}"></label>
         <label>Gain dB<input data-eq-index="${i}" data-eq-key="gain" type="number" min="${["low","high"].includes(b.id)?-12:-24}" max="${["low","high"].includes(b.id)?12:24}" step="0.1" value="${b.gain}" ${eqSupportsGain(b)?"":"disabled"}></label>
         <label>Q<input data-eq-index="${i}" data-eq-key="q" type="number" min="0.1" max="20" step="0.1" value="${b.q}"></label>
-        <div class="row"><button class="btn sm ${eqSoloBand===i?"on":"ghost"}" data-eq-solo="${i}" title="Show only this band in the response plot; audio is unchanged">Plot solo</button><button class="btn sm ghost" data-eq-delete="${i}" ${section.bands.length<=1||["low","high"].includes(b.id)?"disabled":""}>×</button></div></div>`).join("");
+        <div class="row"><button class="btn sm ${eqSoloBand===i?"on":"ghost"}" data-eq-solo="${i}" title="Show only this band in the response plot; audio is unchanged">Plot solo</button><button class="btn sm ghost" data-eq-delete="${i}" aria-label="Delete band ${i+1}" ${section.bands.length<=1||["low","high"].includes(b.id)?"disabled":""}>×</button></div></div>`).join("");
       qsa("[data-eq-key]").forEach(el => el.addEventListener("input", e => {
         const bands=audioState.bands, i=Number(e.target.dataset.eqIndex), key=e.target.dataset.eqKey;
-        bands[i][key] = e.target.type === "checkbox" ? e.target.checked : (key === "type" ? e.target.value : Number(e.target.value));
+        if (e.target.type === "number") {
+          // An emptied or half-typed field is not a value: wait for a real number.
+          const v = e.target.valueAsNumber, min = Number(e.target.min), max = Number(e.target.max);
+          if (!Number.isFinite(v) || v < min || v > max) return;
+          bands[i][key] = v;
+        } else bands[i][key] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
         if(key==="type"){if(!eqSupportsGain(bands[i]))bands[i].gain=0;renderEqBands();}
-        renderEqPlot(); scheduleAudioSave();
+        renderEqPlot(); eqSyncTrialSummary(); scheduleAudioSave();
       }));
       // Labels contain the visible switch and the number-field captions. If a
       // label click rebuilds the row, the browser never gets to perform its
@@ -1349,7 +1382,7 @@ HTML = r"""<!doctype html>
       qsa("[data-eq-row]").forEach(row=>row.addEventListener("click",e=>{if(e.target.closest("input,select,button,label"))return;selectedEqBand=Number(row.dataset.eqRow);renderAudioEditor();}));
       qsa("[data-eq-solo]").forEach(el=>el.addEventListener("click",e=>{const i=Number(e.currentTarget.dataset.eqSolo);eqSoloBand=eqSoloBand===i?null:i;selectedEqBand=i;renderAudioEditor();}));
       qsa("[data-eq-delete]").forEach(el => el.addEventListener("click", e => {
-        const bands=audioState.bands, i=Number(e.currentTarget.dataset.eqDelete);bands.splice(i,1);if(eqSoloBand===i)eqSoloBand=null;else if(eqSoloBand>i)eqSoloBand--;if(selectedEqBand>=bands.length)selectedEqBand=bands.length-1;renderAudioEditor(); scheduleAudioSave();
+        eqRemoveBand(Number(e.currentTarget.dataset.eqDelete)); renderAudioEditor(); scheduleAudioSave();
       }));
     }
 
@@ -1361,8 +1394,8 @@ HTML = r"""<!doctype html>
       const peak = Number(h.peak_db), where = h.peak_hz != null && h.output_channel != null
         ? ` at ${h.peak_hz >= 1000 ? (h.peak_hz/1000).toFixed(1)+" kHz" : Math.round(h.peak_hz)+" Hz"} on output ${Number(h.output_channel)+1}` : "";
       const missing = (h.not_counted || []).length
-        ? ` <span class="warn">Not counted: ${(h.not_counted).map(esc).join("; ")}.</span>` : "";
-      return ` Whole-chain peak ${peak >= 0 ? "+" : ""}${peak.toFixed(1)} dB${where}, kept ${Number(h.margin_db ?? 0).toFixed(1)} dB below full scale.${missing}`;
+        ? ` <span class="warn">Partial estimate: these stages are not counted and can still push the output past full scale: ${(h.not_counted).map(esc).join("; ")}.</span>` : "";
+      return ` Estimated whole-chain peak ${peak >= 0 ? "+" : ""}${peak.toFixed(1)} dB${where}; the preamp puts it ${Number(h.margin_db ?? 0).toFixed(1)} dB below full scale. The margin covers transients and rounding.${missing}`;
     }
 
     function renderAudioEditor(status = {}) {
@@ -1997,7 +2030,7 @@ HTML = r"""<!doctype html>
     qs("#eqAdd").addEventListener("click", () => {
       const section=audioState;
       if (!section || section.bands.length >= 16) { toast("A maximum of 16 EQ bands is supported."); return; }
-      section.bands.push({id:`band_${Date.now().toString(36)}`,enabled:true,type:"Peaking",freq:1000,gain:0,q:1});
+      section.bands.push({id:eqNewBandId(),enabled:true,type:"Peaking",freq:1000,gain:0,q:1});
       selectedEqBand=section.bands.length-1; renderAudioEditor(); scheduleAudioSave();
     });
     qs("#eqFlat").addEventListener("click", () => {

@@ -145,8 +145,9 @@ def test_profile_shelf_overshoot_is_covered_with_the_user_eq_off() -> None:
     assert 6.8 < report["peak_db"] < 7.0
     assert 55 < report["peak_hz"] < 70
     assert preamp == pytest.approx(-report["peak_db"], abs=0.011)
-    eq_step = next(s for s in updated["pipeline"] if s.get("description") == audio_eq.PIPELINE_DESCRIPTION)
-    assert eq_step["names"] == ["cdsp_ui_eq_preamp"]
+    assert not any(s.get("description") == audio_eq.PIPELINE_DESCRIPTION for s in updated["pipeline"])
+    assert updated["pipeline"][-1]["description"] == audio_eq.HEADROOM_DESCRIPTION
+    assert updated["pipeline"][-1]["names"] == ["cdsp_ui_eq_preamp"]
 
 
 def test_attenuation_already_in_the_chain_is_credited_but_boosts_are_not() -> None:
@@ -350,3 +351,23 @@ def test_repeated_reconciles_reuse_the_computed_peak() -> None:
     assert again["not_counted"] == []
     config["filters"]["b"]["parameters"]["gain"] = 4.4
     assert eq_headroom.chain_peak(config)["peak_db"] == pytest.approx(4.4, abs=0.01)
+
+
+def test_preamp_covers_outputs_the_user_eq_never_touches() -> None:
+    """Sol review: a boost on a non-program path must be attenuated too.
+
+    Four channels, no mixer: the user EQ goes on 0/1 but a +6 dB profile bell
+    sits on channel 2.  The preamp is sized from that bell, so it has to land
+    on channel 2 as well -- it is a last step across every output channel.
+    """
+    config = {
+        "devices": {"samplerate": 48000, "capture": {"channels": 4}},
+        "filters": {"bump": _bq("Peaking", 1000, 6, 2)},
+        "pipeline": [{"type": "Filter", "channels": [2], "names": ["bump"]}],
+    }
+    updated, preamp = audio_eq.apply_audio_overlay(config, _state(enabled=False))
+    assert preamp == pytest.approx(-6.0, abs=0.02)
+    last = updated["pipeline"][-1]
+    assert last["description"] == audio_eq.HEADROOM_DESCRIPTION
+    assert last["channels"] == [0, 1, 2, 3]
+    assert audio_eq.apply_audio_overlay(updated, _state(enabled=False))[0] == updated
