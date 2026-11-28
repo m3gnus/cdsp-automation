@@ -770,6 +770,7 @@ if write_marker digest; then echo UNSAFE-ACCEPTED; fi
             log = root / "calls.log"
             (base / ".venv" / "bin" / "activate").write_text(
                 f'pip() {{ printf "pip %s\\n" "$*" >> {log!s}; }}\n'
+                "python3() { cat >/dev/null; }\n"
                 "deactivate() { :; }\n",
                 encoding="utf-8",
             )
@@ -797,6 +798,124 @@ if write_marker digest; then echo UNSAFE-ACCEPTED; fi
             self.assertIn("refresh", calls)
             self.assertIn("left running untouched", output)
             self.assertIn("menu option 9", output)
+
+    PYCAMILLADSP_PIN = (
+        "git+https://github.com/HEnquist/pycamilladsp.git"
+        "@fdc0d163e02dd73206a493402b43c83502ad83d7"
+    )
+
+    def _pip_venv(
+        self,
+        root: Path,
+        log: Path,
+        *,
+        pip_fails: bool = False,
+        verify_fails: bool = False,
+    ) -> Path:
+        """A stub venv whose pip and python3 only record their calls."""
+        base = root / "site"
+        (base / ".venv" / "bin").mkdir(parents=True)
+        pip_status = (
+            'if [[ "$*" == *pycamilladsp* ]]; then return 1; fi; ' if pip_fails else ""
+        )
+        verify_status = "return 1; " if verify_fails else ""
+        (base / ".venv" / "bin" / "activate").write_text(
+            f'pip() {{ printf "pip %s\\n" "$*" >> {log!s}; {pip_status}return 0; }}\n'
+            f'python3() {{ cat >/dev/null; printf "verify %s\\n" "$*" >> {log!s}; '
+            f"{verify_status}}}\n"
+            "deactivate() { :; }\n",
+            encoding="utf-8",
+        )
+        return base
+
+    def _update_stubs(self, root: Path, log: Path) -> list[str]:
+        return [
+            f"STATE_DIR={root!s}",
+            "download_scripts() { :; }",
+            "ensure_audio_state_storage() { :; }",
+            "ensure_venv() { :; }",
+            "audit_operator_volume_limits() { :; }",
+            "source_switcher_present() { return 1; }",
+            "print_install_summary() { :; }",
+            f'refresh_installed_units() {{ printf "refresh\\n" >> {log!s}; }}',
+        ]
+
+    def test_both_install_paths_install_the_same_pinned_pycamilladsp(self) -> None:
+        """Install and update pin one tested commit, never upstream HEAD."""
+        installer = INSTALLER.read_text(encoding="utf-8")
+        self.assertEqual(installer.count("pycamilladsp.git"), 1)
+        for function in ("install_dependencies", "update_utilities"):
+            body = installer.split(f"{function}() {{", 1)[1].split("\n}", 1)[0]
+            self.assertIn("if ! install_pycamilladsp; then", body, function)
+
+        pinned = []
+        for action in ("install_dependencies", "update_utilities"):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                log = root / "calls.log"
+                base = self._pip_venv(root, log)
+                self._run(
+                    "\n".join(
+                        self._update_stubs(root, log)
+                        + [
+                            "sudo() { :; }",
+                            'rustc() { echo "rustc 1.90.0"; }',
+                            "curl() { return 1; }",
+                            action,
+                        ]
+                    ),
+                    env={"HOME": str(root), "CDSP_AUTOMATION_BASE_DIR": str(base)},
+                )
+                calls = log.read_text(encoding="utf-8").splitlines()
+                installs = [c for c in calls if "pycamilladsp" in c]
+                self.assertEqual(len(installs), 1, calls)
+                # A venv installed from HEAD must really move to the pin.
+                self.assertIn("--force-reinstall", installs[0])
+                self.assertIn("--no-deps", installs[0])
+                self.assertIn(
+                    "verify - fdc0d163e02dd73206a493402b43c83502ad83d7", calls
+                )
+                pinned.append(installs[0].split()[-1])
+        self.assertEqual(pinned, [self.PYCAMILLADSP_PIN] * 2)
+
+    def test_failed_pycamilladsp_install_stops_update_before_unit_refresh(
+        self,
+    ) -> None:
+        """Even on the left of `||`, where set -e is off, no service restarts."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "calls.log"
+            base = self._pip_venv(root, log, pip_fails=True)
+            output = self._run(
+                "\n".join(
+                    self._update_stubs(root, log)
+                    + ['update_utilities || echo "status=$?"']
+                ),
+                env={"HOME": str(root), "CDSP_AUTOMATION_BASE_DIR": str(base)},
+            )
+            calls = log.read_text(encoding="utf-8")
+            self.assertNotIn("refresh", calls)
+            self.assertNotIn("verify", calls)
+            self.assertIn("status=1", output)
+            self.assertIn("could not install pycamilladsp", output)
+            self.assertIn("before any service was restarted", output)
+
+    def test_unpinned_pycamilladsp_stops_update_before_unit_refresh(self) -> None:
+        """pip succeeded but the venv does not record the pinned commit."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "calls.log"
+            base = self._pip_venv(root, log, verify_fails=True)
+            output = self._run(
+                "\n".join(
+                    self._update_stubs(root, log)
+                    + ['update_utilities || echo "status=$?"']
+                ),
+                env={"HOME": str(root), "CDSP_AUTOMATION_BASE_DIR": str(base)},
+            )
+            self.assertNotIn("refresh", log.read_text(encoding="utf-8"))
+            self.assertIn("status=1", output)
+            self.assertIn("did not end up at commit", output)
 
     def test_spotify_sync_skips_loudly_when_raspotify_is_absent(self) -> None:
         """No unit means no clone, no cargo, and no aborted installer."""
@@ -1365,7 +1484,8 @@ if write_marker digest; then echo UNSAFE-ACCEPTED; fi
             (base / ".venv" / "bin").mkdir(parents=True)
             log = root / "calls.log"
             (base / ".venv" / "bin" / "activate").write_text(
-                "pip() { :; }\ndeactivate() { :; }\n", encoding="utf-8"
+                "pip() { :; }\npython3() { cat >/dev/null; }\ndeactivate() { :; }\n",
+                encoding="utf-8",
             )
             (base / "cdsp-automation.env").write_text("", encoding="utf-8")
             services = [
