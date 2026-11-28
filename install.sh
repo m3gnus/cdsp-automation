@@ -98,6 +98,10 @@ INSTALLATION_UI_PORT=$CONTROL_UI_PORT_DEFAULT
 # request; then open the UI once as http://<pi>:8088/#token=<secret> and the
 # page keeps it.  Read-only status pages stay open either way.
 INSTALLATION_UI_TOKEN=
+# Extra names the control UI is opened by (a router DNS name, a Tailscale
+# MagicDNS name), comma-separated exact names: preamp.lan,pi.tailnet.ts.net
+# Without one, changes made through that name are refused as cross-origin.
+INSTALLATION_UI_ALLOWED_HOSTS=
 # Shown in the control UI's page title and header.
 SITE_NAME=CamillaDSP
 REMOTE_NAME=HID Remote01 Keyboard
