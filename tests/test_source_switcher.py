@@ -3290,3 +3290,34 @@ def test_an_explicit_unmute_after_recovery_sticks(tmp_path: Path) -> None:
     # Later passes leave the listener's own unmute alone.
     assert len(apply.calls) == 2
     assert engine.volume.mute is False
+
+
+class StartingLoopEngine(LoopEngine):
+    """An engine still starting up: the first connect attempts fail."""
+
+    def __init__(self, path: str, *, refusals: int, mute: bool = False) -> None:
+        super().__init__(path, mute=mute)
+        self.refusals = refusals
+
+    def connect(self) -> None:
+        if self.refusals:
+            self.refusals -= 1
+            raise ConnectionRefusedError("CamillaDSP is not listening yet")
+        super().connect()
+
+
+def test_an_engine_still_starting_does_not_leave_the_listener_muted(
+    tmp_path: Path,
+) -> None:
+    # Boot or an engine restart: connecting fails a few times. That is not a
+    # fault in a verified graph, so once connected the listener's own mute
+    # state comes back as on any normal start.
+    path = _loop_config(tmp_path)
+    engine = StartingLoopEngine(path, refusals=3, mute=False)
+    apply = ScriptedApply()
+    created = run_fault_loop(tmp_path, [engine], apply, budget=20.0)
+
+    assert len(created) >= 2  # each refused connect discarded its client
+    assert len(apply.calls) == 1
+    assert apply.calls[0][2] is False
+    assert engine.volume.mute is False

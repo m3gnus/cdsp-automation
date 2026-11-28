@@ -2541,13 +2541,18 @@ def main() -> int:
             # latch muted and re-apply; that apply leaves the engine muted.
             applied = False
             startup_configs_validated = False
-            fault_muted = True
-            fault_mute_verified = False
-            try:
-                with audio_control_lock(AUDIO_CONTROL_LOCK_PATH):
-                    cdsp.volume.set_main_mute(True)
-            except Exception:
-                pass
+            if not connecting:
+                # A failed (re)connect is not a fault in a verified graph: the
+                # next connection already forgets the saved listener state and
+                # mutes before validating, so an engine that is merely still
+                # starting (boot, restart) does not leave the music muted.
+                fault_muted = True
+                fault_mute_verified = False
+                try:
+                    with audio_control_lock(AUDIO_CONTROL_LOCK_PATH):
+                        cdsp.volume.set_main_mute(True)
+                except Exception:
+                    pass
             if connecting or not is_known_rejection(exc):
                 # A broken client may still report connected: drop it so the
                 # next pass opens a fresh connection (and mutes it first).
