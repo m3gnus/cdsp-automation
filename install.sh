@@ -324,7 +324,7 @@ prepare_install() {
 ensure_user_writable_dir() {
   local dir="$1"
   if [[ ! -d "$dir" ]]; then
-    sudo install -d -m 0750 -o "$INSTALL_USER" -g "$INSTALL_USER" "$dir"
+    sudo install -d -m 0750 -o "$INSTALL_USER" -g "$INSTALL_GROUP" "$dir"
   elif ! sudo -u "$INSTALL_USER" test -w "$dir"; then
     echo "Configured state directory is not writable by $INSTALL_USER: $dir" >&2
     echo "Use a dedicated application directory; existing directory ownership is never changed." >&2
@@ -698,12 +698,19 @@ EOL
 }
 
 install_iso226_engine() {
-  local status=0
+  local status=0 config_dir
+  local -a builder_env=()
+  # The smoke-test must load the configs this site actually deploys.  Unset
+  # leaves the builder's own default in force rather than overriding it empty.
+  config_dir="$(get_env_value CDSP_CONFIG_DIR)"
+  if [[ -n "$config_dir" ]]; then
+    builder_env=("CDSP_CONFIG_DIR=$config_dir")
+  fi
   echo "Building the pinned CamillaDSP 4.1.3 ISO 226 engine..."
   # The builder preflights the running engine before it checks for a toolchain
   # or clones anything, and reserves status 3 for "this engine cannot be
   # replaced here" so a skip is never confused with a broken build.
-  "$SCRIPTS_DIR/build_camilladsp_iso226.sh" "$BASE_DIR/camilladsp-iso226/camilladsp-v4.1.3-iso226.patch" || status=$?
+  env ${builder_env[@]+"${builder_env[@]}"} "$SCRIPTS_DIR/build_camilladsp_iso226.sh" "$BASE_DIR/camilladsp-iso226/camilladsp-v4.1.3-iso226.patch" || status=$?
   if [[ "$status" -eq 3 ]]; then
     echo "The ISO 226 engine replaces /usr/local/bin/camilladsp; see the README prerequisite." >&2
     return 3
