@@ -189,6 +189,8 @@ SOURCE_CHOICES = {
     "analog": "Analog",
 }
 
+# Only the engine, the switcher and this UI count towards the header's health
+# dot; everything else is optional on a given installation.
 SERVICE_CATALOG: dict[str, dict[str, Any]] = {
     UI_SERVICE: {
         "label": "Control UI",
@@ -205,7 +207,7 @@ SERVICE_CATALOG: dict[str, dict[str, Any]] = {
     "camillagui.service": {
         "label": "CamillaDSP GUI",
         "group": "Audio",
-        "required": True,
+        "required": False,
         "controls": ["start", "restart", "stop"],
     },
     "cdsp-source-switcher.service": {
@@ -217,13 +219,13 @@ SERVICE_CATALOG: dict[str, dict[str, Any]] = {
     "cdsp-trigger.service": {
         "label": "Amp trigger",
         "group": "Automation",
-        "required": True,
+        "required": False,
         "controls": ["start", "restart", "stop"],
     },
     "cdsp-remote.service": {
         "label": "HID remote",
         "group": "Automation",
-        "required": True,
+        "required": False,
         "controls": ["start", "restart", "stop"],
     },
     "lyrionmusicserver.service": {
@@ -232,11 +234,25 @@ SERVICE_CATALOG: dict[str, dict[str, Any]] = {
         "required": False,
         "controls": ["start", "restart", "stop"],
     },
+    # Receivers are optional and site-specific: status and logs only, so the
+    # diagnostics view never widens what the UI may do to them.
+    "shairport-sync.service": {
+        "label": "AirPlay receiver",
+        "group": "Playback",
+        "required": False,
+        "controls": [],
+    },
+    "raspotify.service": {
+        "label": "Spotify receiver",
+        "group": "Playback",
+        "required": False,
+        "controls": [],
+    },
     "squeezelite-main.service": {
         "label": "Main six-channel player",
         "group": "Playback",
-        "required": True,
-        "controls": ["start", "restart", "stop"],
+        "required": False,
+        "controls": [],
     },
 }
 

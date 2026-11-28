@@ -1811,3 +1811,78 @@ def test_narrow_screens_wrap_eq_source_volume_and_diagnostics_rows() -> None:
     # Diagnostics details drop beneath their titles and wrap long text.
     assert ".diag-row { grid-template-columns: 18px minmax(0, 1fr); }" in block
     assert ".diag-row > :nth-child(3) { grid-column: 2; overflow-wrap: anywhere; }" in block
+
+
+CORE_UNITS = {
+    "camilladsp.service",
+    "cdsp-source-switcher.service",
+    "cdsp-control-ui.service",
+}
+RECEIVER_UNITS = (
+    "shairport-sync.service",
+    "raspotify.service",
+    "squeezelite-main.service",
+)
+
+
+def _service_payload(states: dict[str, tuple[str, str]]) -> dict:
+    """service_status() with each unit's (LoadState, ActiveState); others not-found."""
+    output = "\n".join(
+        _stanza(
+            Id=unit,
+            Names=unit,
+            LoadState=states.get(unit, ("not-found", "inactive"))[0],
+            ActiveState=states.get(unit, ("not-found", "inactive"))[1],
+            SubState="dead",
+            Description=unit,
+        )
+        for unit in web_ui.SERVICE_CATALOG
+    )
+    with patch.object(web_ui, "run", return_value=output):
+        return web_ui.service_status()
+
+
+def test_only_the_engine_switcher_and_ui_are_required() -> None:
+    required = {u for u, meta in web_ui.SERVICE_CATALOG.items() if meta["required"]}
+    assert required == CORE_UNITS
+    # A minimal install: only the core runs, everything optional is missing.
+    payload = _service_payload({u: ("loaded", "active") for u in CORE_UNITS})
+    core = [s for s in payload.values() if s["required"]]
+    assert len(core) == 3 and all(s["active"] == "active" for s in core)
+    assert all(
+        s["load"] == "not-found" for s in payload.values() if not s["required"]
+    )
+    # A failed core unit is still reported against health.
+    states = {u: ("loaded", "active") for u in CORE_UNITS}
+    states["cdsp-source-switcher.service"] = ("loaded", "failed")
+    payload = _service_payload(states)
+    assert payload["cdsp-source-switcher.service"]["required"] is True
+    assert payload["cdsp-source-switcher.service"]["active"] == "failed"
+
+
+def test_receivers_are_read_only_status_and_log_entries() -> None:
+    states = {u: ("loaded", "active") for u in CORE_UNITS}
+    states["shairport-sync.service"] = ("loaded", "active")
+    payload = _service_payload(states)
+    for unit in RECEIVER_UNITS:
+        assert web_ui.SERVICE_CATALOG[unit]["required"] is False
+        assert payload[unit]["controls"] == []
+    assert payload["shairport-sync.service"]["active"] == "active"
+    assert payload["raspotify.service"]["load"] == "not-found"
+
+    for unit in RECEIVER_UNITS:
+        for action in ("start", "stop", "restart"):
+            with patch.object(web_ui, "run_checked") as run_checked:
+                try:
+                    web_ui.service_action(unit, action)
+                except ValueError as error:
+                    assert "not allowed" in str(error)
+                else:
+                    raise AssertionError(f"{action} {unit} was allowed")
+            run_checked.assert_not_called()
+
+        with patch.object(web_ui, "run", return_value="log line") as run:
+            handler = _get(f"/api/logs?unit={unit}")
+        assert handler.status == HTTPStatus.OK
+        assert handler.response_body() == {"logs": "log line"}
+        assert run.call_args.args[0][:3] == ["journalctl", "-u", unit]
