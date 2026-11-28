@@ -3014,3 +3014,310 @@ def test_main_loop_routes_speaker_transitions_through_the_retry_latch() -> None:
     assert "failed_transition.holds(transition_key" in source
     assert "failed_transition.record(transition_key" in source
     assert "_apply_speaker_transition(" in source
+
+
+class LoopEngine:
+    """A CamillaDSP client for main-loop fault tests: one engine per object."""
+
+    def __init__(self, path: str, *, mute: bool = False, connected: bool = False):
+        self.config = FakeSwitcherConfig(path)
+        self.volume = FakeSwitcherVolume(mute=mute)
+        self.general = SimpleNamespace(state=lambda: "running", reload=lambda: None)
+        self.levels = SimpleNamespace(capture_rms=lambda: [-120.0, -120.0])
+        self.connected = connected
+        self.connects = 0
+        self.disconnects = 0
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def connect(self) -> None:
+        self.connects += 1
+        self.connected = True
+
+    def disconnect(self) -> None:
+        self.disconnects += 1
+        self.connected = False
+
+
+class DeadLoopEngine(LoopEngine):
+    """A broken websocket that keeps reporting connected, even when dropped."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path, connected=True)
+
+        def lost(*_args):
+            raise ConnectionError("Lost connection to CamillaDSP")
+
+        self.volume = SimpleNamespace(
+            main_mute=lost, set_main_mute=lost, main_volume=lost
+        )
+        self.config = SimpleNamespace(file_path=lost, active=lost)
+
+    def is_connected(self) -> bool:
+        return True
+
+
+class SilentMotu:
+    def __init__(self, *_args) -> None:
+        pass
+
+    def read(self) -> dict:
+        return {}
+
+    def serve_volume_request(self) -> None:
+        pass
+
+
+def run_fault_loop(
+    tmp_path: Path,
+    clients: list[LoopEngine],
+    apply_config: Callable,
+    *,
+    budget: float = 30.0,
+    validate_configs: Callable | None = None,
+    on_sleep: Callable[[float], None] | None = None,
+) -> list[LoopEngine]:
+    """Drive main() over ``clients``, one per CamillaClient() call (the last
+    one repeats); return the clients main() actually created."""
+    path = tmp_path / "streamer.yml"
+    created: list[LoopEngine] = []
+
+    def factory(*_args) -> LoopEngine:
+        client = clients[min(len(created), len(clients) - 1)]
+        created.append(client)
+        return client
+
+    clock = SwitcherLoopClock(budget=budget)
+    if on_sleep is not None:
+        base_sleep = clock.sleep
+
+        def sleep(seconds: float) -> None:
+            on_sleep(clock.now)
+            base_sleep(seconds)
+
+        clock.sleep = sleep
+    guards = [
+        patch.object(switcher, "CamillaClient", factory),
+        patch.object(switcher, "MotuConnection", SilentMotu),
+        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
+        patch.object(switcher, "TOSLINK_MOTU_METERS", False),
+        patch.object(switcher, "ANALOG_MOTU_METERS", False),
+        patch.dict(switcher.CONFIGS, {"streamer": str(path)}, clear=True),
+        patch.object(
+            switcher,
+            "validate_configs",
+            side_effect=validate_configs or (lambda *_a: None),
+        ),
+        patch.object(switcher, "require_selected_profile_available"),
+        patch.object(switcher, "ensure_current_speaker_audio_eq"),
+        patch.object(switcher, "read_manual_source", return_value=None),
+        patch.object(
+            switcher,
+            "current_speaker_selection",
+            return_value={"selected": switcher.DEFAULT_SPEAKER_ID, "revision": 0},
+        ),
+        patch.object(
+            switcher,
+            "managed_config_identity",
+            side_effect=lambda current: (
+                (Path(current).stem, switcher.DEFAULT_SPEAKER_ID) if current else None
+            ),
+        ),
+        patch.object(switcher, "is_alsa_active", return_value=True),
+        patch.object(switcher, "is_gadget_available", return_value=False),
+        patch.object(
+            switcher,
+            "resolve_config_target",
+            side_effect=lambda *_a, **_k: {"path": str(path)},
+        ),
+        patch.object(switcher, "apply_config", side_effect=apply_config),
+        patch.object(switcher, "time", clock),
+        contextlib.redirect_stdout(io.StringIO()),
+    ]
+    with contextlib.ExitStack() as stack:
+        for guard in guards:
+            stack.enter_context(guard)
+        try:
+            switcher.main()
+        except LoopStop:
+            pass
+    return created
+
+
+class ScriptedApply:
+    """apply_config's mute contract: fail muted, or put back ``restore_mute``."""
+
+    def __init__(self, failures: int = 0) -> None:
+        self.failures = failures
+        self.calls: list[tuple[object, bool, object]] = []
+
+    def __call__(self, cdsp, _path, **kwargs) -> None:
+        restore = kwargs.get("restore_mute")
+        self.calls.append((cdsp, cdsp.volume.mute, restore))
+        if restore is None:
+            restore = cdsp.volume.mute
+        cdsp.volume.set_main_mute(True)
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("CamillaDSP did not retain the requested config path")
+        cdsp.volume.set_main_mute(bool(restore))
+
+
+def _loop_config(tmp_path: Path) -> str:
+    path = tmp_path / "streamer.yml"
+    path.write_text("devices: {}\n")
+    return str(path)
+
+
+def test_fault_loop_normal_startup_restores_an_unmuted_listener(
+    tmp_path: Path,
+) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    apply = ScriptedApply()
+    run_fault_loop(tmp_path, [engine], apply, budget=10.0)
+
+    assert len(apply.calls) == 1
+    _client, muted_at_apply, restore = apply.calls[0]
+    assert muted_at_apply is True
+    assert restore is False
+    assert engine.volume.mute is False
+
+
+def test_failed_validation_then_success_on_the_same_client_stays_muted(
+    tmp_path: Path,
+) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    validations: list[str] = []
+
+    def validate(speaker: str) -> None:
+        validations.append(speaker)
+        if len(validations) == 1:
+            raise FileNotFoundError("Missing CamillaDSP config(s): streamer.yml")
+
+    apply = ScriptedApply()
+    run_fault_loop(tmp_path, [engine], apply, budget=15.0, validate_configs=validate)
+
+    assert len(validations) >= 2
+    assert len(apply.calls) == 1
+    assert apply.calls[0][1:] == (True, True)
+    # The listener was unmuted before the fault; recovery must not restore it.
+    assert engine.volume.mute is True
+    # A config rejection does not churn the connection.
+    assert engine.connects == 1 and engine.disconnects == 0
+
+
+def test_failed_apply_then_success_on_the_same_client_stays_muted(
+    tmp_path: Path,
+) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    apply = ScriptedApply(failures=1)
+    run_fault_loop(tmp_path, [engine], apply, budget=15.0)
+
+    assert len(apply.calls) == 2
+    # The first attempt carried the listener's state; the retry after the
+    # fault must leave the engine muted instead.
+    assert apply.calls[0][2] is False
+    assert apply.calls[1][1:] == (True, True)
+    assert engine.volume.mute is True
+    assert engine.disconnects == 0
+
+
+def test_a_fault_then_a_fresh_unmuted_engine_is_muted_before_reapply(
+    tmp_path: Path,
+) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    apply = ScriptedApply(failures=1)
+
+    def apply_then_engine_restarts(cdsp, path, **kwargs) -> None:
+        try:
+            apply(cdsp, path, **kwargs)
+        except RuntimeError:
+            # The engine process restarts: the websocket drops.
+            cdsp.connected = False
+            raise
+
+    original_connect = engine.connect
+
+    def connect() -> None:
+        original_connect()
+        if engine.connects > 1:
+            # The replacement engine comes up unmuted.
+            engine.volume.mute = False
+
+    engine.connect = connect
+    run_fault_loop(tmp_path, [engine], apply_then_engine_restarts, budget=15.0)
+
+    assert engine.connects == 2
+    assert len(apply.calls) == 2
+    # Muted before the re-apply, and the re-apply leaves it muted.
+    assert apply.calls[1][1:] == (True, True)
+    assert engine.volume.mute is True
+
+
+def test_a_dead_client_that_reports_connected_is_discarded_and_reconnected(
+    tmp_path: Path,
+) -> None:
+    path = _loop_config(tmp_path)
+    dead = DeadLoopEngine(path)
+    fresh = LoopEngine(path, mute=False)
+    apply = ScriptedApply()
+    created = run_fault_loop(tmp_path, [dead, fresh], apply, budget=15.0)
+
+    assert created[:2] == [dead, fresh]
+    assert dead.disconnects >= 1
+    assert fresh.connects == 1
+    assert len(apply.calls) == 1
+    client, muted_at_apply, restore = apply.calls[0]
+    assert client is fresh
+    assert (muted_at_apply, restore) == (True, True)
+    assert fresh.volume.mute is True
+
+
+def test_an_explicit_unmute_after_recovery_sticks(tmp_path: Path) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    apply = ScriptedApply(failures=1)
+    after_recovery: list[bool] = []
+
+    def listener(_now: float) -> None:
+        if len(apply.calls) == 2 and not after_recovery:
+            after_recovery.append(engine.volume.mute)
+            engine.volume.set_main_mute(False)  # the listener presses unmute
+
+    run_fault_loop(tmp_path, [engine], apply, budget=30.0, on_sleep=listener)
+
+    assert after_recovery == [True]
+    # Later passes leave the listener's own unmute alone.
+    assert len(apply.calls) == 2
+    assert engine.volume.mute is False
+
+
+class StartingLoopEngine(LoopEngine):
+    """An engine still starting up: the first connect attempts fail."""
+
+    def __init__(self, path: str, *, refusals: int, mute: bool = False) -> None:
+        super().__init__(path, mute=mute)
+        self.refusals = refusals
+
+    def connect(self) -> None:
+        if self.refusals:
+            self.refusals -= 1
+            raise ConnectionRefusedError("CamillaDSP is not listening yet")
+        super().connect()
+
+
+def test_an_engine_still_starting_does_not_leave_the_listener_muted(
+    tmp_path: Path,
+) -> None:
+    # Boot or an engine restart: connecting fails a few times. That is not a
+    # fault in a verified graph, so once connected the listener's own mute
+    # state comes back as on any normal start.
+    path = _loop_config(tmp_path)
+    engine = StartingLoopEngine(path, refusals=3, mute=False)
+    apply = ScriptedApply()
+    created = run_fault_loop(tmp_path, [engine], apply, budget=20.0)
+
+    assert len(created) >= 2  # each refused connect discarded its client
+    assert len(apply.calls) == 1
+    assert apply.calls[0][2] is False
+    assert engine.volume.mute is False
