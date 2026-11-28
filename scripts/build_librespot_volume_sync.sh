@@ -93,11 +93,16 @@ marker_matches() {
 }
 
 write_marker() {
-  local digest="$1" marker_tmp install_user
+  local digest="$1" marker_tmp install_user install_group
   install_user="$(id -un)"
+  install_group="$(id -gn)"
+  if [[ ! "$install_group" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "Could not determine a safe primary group for $install_user" >&2
+    return 1
+  fi
   marker_tmp="$BUILD_DIR/librespot-volume-sync.marker"
   printf '%s %s\n' "$MARKER_FORMAT" "$digest" > "$marker_tmp"
-  sudo install -d -m 0750 -o "$install_user" -g "$install_user" "$(dirname "$MARKER")"
+  sudo install -d -m 0750 -o "$install_user" -g "$install_group" "$(dirname "$MARKER")"
   sudo install -m 0644 "$marker_tmp" "$MARKER"
 }
 

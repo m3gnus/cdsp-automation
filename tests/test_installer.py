@@ -453,6 +453,121 @@ ensure_audio_state_storage
 
             self.assertEqual(seen.read_text(encoding="utf-8").strip(), "--uninstall")
 
+    # --- Directory ownership uses the primary group, not the username -------
+
+    def test_state_directory_is_created_with_the_primary_group(self) -> None:
+        """A user whose primary group is not named after them still gets it."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "sudo.log"
+            self._run(
+                "\n".join(
+                    [
+                        "INSTALL_USER=alice",
+                        "INSTALL_GROUP=audiousers",
+                        f'sudo() {{ printf "%s\\n" "$*" >> {log!s}; }}',
+                        f"ensure_user_writable_dir {root!s}/fresh",
+                    ]
+                ),
+                env={"HOME": directory, "CDSP_AUTOMATION_BASE_DIR": directory},
+            )
+            calls = log.read_text(encoding="utf-8")
+            self.assertIn(
+                f"install -d -m 0750 -o alice -g audiousers {root!s}/fresh", calls
+            )
+            self.assertNotIn("-g alice", calls)
+
+    def test_volume_sync_marker_directory_uses_the_primary_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / "build"
+            build.mkdir()
+            log = root / "sudo.log"
+            builder = REPOSITORY / "scripts" / "build_librespot_volume_sync.sh"
+            command = f"""
+set -euo pipefail
+export CDSP_AUTOMATION_LIBRESPOT_MARKER={root!s}/state/marker.sha256
+source {builder!s}
+id() {{ case "$1" in -un) echo alice ;; -gn) echo "$FAKE_GROUP" ;; esac; }}
+sudo() {{ printf '%s\\n' "$*" >> {log!s}; }}
+BUILD_DIR={build!s}
+FAKE_GROUP=audiousers
+write_marker digest
+FAKE_GROUP='bad group'
+if write_marker digest; then echo UNSAFE-ACCEPTED; fi
+"""
+            result = subprocess.run(
+                ["bash", "-c", command],
+                capture_output=True,
+                text=True,
+                env=os.environ.copy(),
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("UNSAFE-ACCEPTED", result.stdout)
+            self.assertIn("safe primary group", result.stderr)
+            calls = log.read_text(encoding="utf-8").splitlines()
+            self.assertIn(
+                f"install -d -m 0750 -o alice -g audiousers {root!s}/state", calls
+            )
+            # The unsafe group never reaches sudo.
+            self.assertEqual(sum("install -d" in call for call in calls), 1)
+
+    # --- The engine smoke-test uses the configured CamillaDSP directory ------
+
+    def _run_engine_builder(
+        self, env_contents: str, status: int = 0
+    ) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "site"
+            scripts = base / "scripts"
+            scripts.mkdir(parents=True)
+            (base / "cdsp-automation.env").write_text(env_contents, encoding="utf-8")
+            seen = root / "builder.log"
+            helper = scripts / "build_camilladsp_iso226.sh"
+            helper.write_text(
+                "#!/bin/bash\n"
+                f'printf "%s\\n" "${{CDSP_CONFIG_DIR-<unset>}}" "$#" >> {seen!s}\n'
+                f"exit {status}\n",
+                encoding="utf-8",
+            )
+            helper.chmod(0o755)
+            output = self._run(
+                "\n".join(
+                    [
+                        "unset CDSP_CONFIG_DIR",
+                        "systemctl() { :; }",
+                        f"SCRIPTS_DIR={scripts!s}",
+                        "status=0",
+                        "install_iso226_engine || status=$?",
+                        'echo "STATUS=$status"',
+                    ]
+                ),
+                env={"HOME": str(root), "CDSP_AUTOMATION_BASE_DIR": str(base)},
+            )
+            return output, seen.read_text(encoding="utf-8")
+
+    def test_engine_builder_receives_a_config_dir_with_spaces_intact(self) -> None:
+        output, seen = self._run_engine_builder(
+            "CDSP_CONFIG_DIR=/srv/camilla dsp/my configs\n"
+        )
+        self.assertEqual(seen.splitlines(), ["/srv/camilla dsp/my configs", "1"])
+        self.assertIn("STATUS=0", output)
+
+    def test_engine_builder_keeps_its_default_when_config_dir_is_unset(self) -> None:
+        for contents in ("", "CDSP_CONFIG_DIR=\n"):
+            output, seen = self._run_engine_builder(contents)
+            self.assertEqual(seen.splitlines(), ["<unset>", "1"], contents)
+            self.assertIn("STATUS=0", output)
+
+    def test_engine_builder_skip_status_still_propagates(self) -> None:
+        output, _ = self._run_engine_builder(
+            "CDSP_CONFIG_DIR=/srv/configs\n", status=3
+        )
+        self.assertIn("STATUS=3", output)
+        self.assertIn("see the README prerequisite", output)
+
     # --- The source switcher is a dependency, not a sibling ------------------
     # Only the switcher writes the audio-ready token that permits an unmute,
     # and only the switcher applies a persisted tone/EQ edit.  So a remote, a
