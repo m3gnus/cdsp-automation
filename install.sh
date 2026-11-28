@@ -18,6 +18,13 @@ ENV_FILE="$BASE_DIR/cdsp-automation.env"
 CONTROL_UI_HOST_DEFAULT="0.0.0.0"
 CONTROL_UI_PORT_DEFAULT="8088"
 BASE_URL="https://raw.githubusercontent.com/m3gnus/cdsp-automation/main/scripts"
+# pycamilladsp is installed from this exact commit, never upstream HEAD, so a
+# routine install or update cannot pull in an untested client.  This commit
+# (package version 4.0.0) is proven against the CamillaDSP 4.1.3 engine.  To
+# bump it: test the new full commit hash against the running engine (connect,
+# mute/volume, reload, reconnect), then replace the hash here.
+PYCAMILLADSP_REF="fdc0d163e02dd73206a493402b43c83502ad83d7"
+PYCAMILLADSP_URL="git+https://github.com/HEnquist/pycamilladsp.git@${PYCAMILLADSP_REF}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_USER="$(/usr/bin/id -un)"
 if [[ ! "$INSTALL_USER" =~ ^[a-zA-Z0-9._-]+$ ]]; then
@@ -238,6 +245,29 @@ ensure_venv() {
   fi
 }
 
+# Install the pinned pycamilladsp into the active venv.  --force-reinstall
+# makes a venv that was installed from HEAD actually move to the pin (pip may
+# otherwise treat the already-installed version as satisfying the request);
+# --no-deps leaves its dependencies to the separate pip line.  The recorded
+# commit is checked afterwards.  Returns non-zero with a message on failure;
+# callers must stop before restarting any service.
+install_pycamilladsp() {
+  if ! pip install --force-reinstall --no-deps "$PYCAMILLADSP_URL"; then
+    echo "ERROR: could not install pycamilladsp at commit $PYCAMILLADSP_REF." >&2
+    return 1
+  fi
+  if ! python3 - "$PYCAMILLADSP_REF" <<'PYEOF'
+import json, sys
+from importlib.metadata import distribution
+info = json.loads(distribution("camilladsp").read_text("direct_url.json") or "{}")
+sys.exit(0 if info.get("vcs_info", {}).get("commit_id") == sys.argv[1] else 1)
+PYEOF
+  then
+    echo "ERROR: pycamilladsp did not end up at commit $PYCAMILLADSP_REF." >&2
+    return 1
+  fi
+}
+
 install_dependencies() {
   echo "Installing system and Python dependencies..."
   sudo apt update
@@ -255,7 +285,12 @@ install_dependencies() {
   # Activate venv for pip installs.
   source "${VENV_DIR}/bin/activate"
   pip install --upgrade pip
-  pip install --upgrade websocket-client evdev pyyaml git+https://github.com/HEnquist/pycamilladsp.git
+  pip install --upgrade websocket-client evdev pyyaml
+  if ! install_pycamilladsp; then
+    deactivate
+    echo "Aborting: dependencies are incomplete." >&2
+    return 1
+  fi
   deactivate
   echo "Dependencies installed."
 }
@@ -320,7 +355,7 @@ download_scripts() {
 }
 
 prepare_install() {
-  install_dependencies
+  install_dependencies || return 1
   download_scripts
   ensure_audio_state_storage
 }
@@ -860,8 +895,12 @@ update_utilities() {
   ensure_audio_state_storage
   ensure_venv
   source "$VENV_DIR/bin/activate"
-  pip install --upgrade git+https://github.com/HEnquist/pycamilladsp.git
   pip install --upgrade websocket-client evdev pyyaml
+  if ! install_pycamilladsp; then
+    deactivate
+    echo "Update aborted before any service was restarted." >&2
+    return 1
+  fi
   deactivate
   # Deliberately no engine rebuild: that would replace the running CamillaDSP
   # binary and restart it, which a routine update must never do.  Menu option 9
