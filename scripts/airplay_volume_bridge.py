@@ -373,8 +373,27 @@ def service_is_active(service: str) -> bool:
     return result.returncode == 0
 
 
+def receiver_service_load_state(service: str) -> str:
+    result = subprocess.run(
+        [SYSTEMCTL_BIN, "show", "-p", "LoadState", "--value", service],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=3,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stdout.strip() or f"exit {result.returncode}"
+        raise RuntimeError(f"could not query {service}: {detail}")
+    return result.stdout.strip()
+
+
 def set_receiver_service(service: str, active: bool) -> None:
     action = "start" if active else "stop"
+    # Either receiver may be installed alone. Only a unit systemd reports as
+    # not-found is skipped; masked units and failed queries still raise.
+    if receiver_service_load_state(service) == "not-found":
+        return
     result = subprocess.run(
         [SUDO_BIN, "-n", SYSTEMCTL_BIN, action, service],
         text=True,
