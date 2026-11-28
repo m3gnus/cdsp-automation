@@ -111,6 +111,50 @@ def configured_ui_token() -> str:
     return os.environ.get("INSTALLATION_UI_TOKEN", "").strip()
 
 
+# One DNS label: letters, digits and inner hyphens, at most 63 characters.
+DNS_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def parse_allowed_host(entry: str) -> str | None:
+    """An INSTALLATION_UI_ALLOWED_HOSTS entry as a lower-case exact DNS name.
+
+    None for anything that is not a plain name: a URL, a port, a wildcard, an
+    IP literal (those are accepted anyway) or a malformed label.
+    """
+    name = (entry or "").strip().lower()
+    if name.endswith("."):
+        name = name[:-1]
+    if not name or len(name) > 253:
+        return None
+    if not all(DNS_LABEL_PATTERN.match(label) for label in name.split(".")):
+        return None
+    try:
+        ipaddress.ip_address(name)
+        return None
+    except ValueError:
+        return name
+
+
+def configured_allowed_hosts() -> tuple[set[str], list[str]]:
+    """Extra names the UI answers to, and the entries that were rejected.
+
+    INSTALLATION_UI_ALLOWED_HOSTS is a comma-separated list of exact DNS names
+    (a router name such as preamp.lan, a Tailscale MagicDNS name).  Nothing is
+    inferred from DNS: only names the operator listed are trusted.
+    """
+    allowed: set[str] = set()
+    rejected: list[str] = []
+    for entry in os.environ.get("INSTALLATION_UI_ALLOWED_HOSTS", "").split(","):
+        if not entry.strip():
+            continue
+        name = parse_allowed_host(entry)
+        if name is None:
+            rejected.append(entry.strip())
+        else:
+            allowed.add(name)
+    return allowed, rejected
+
+
 HOST = ui_bind_host()
 PORT = ui_bind_port()
 CDSP_ENV = ENV_FILE
@@ -3016,16 +3060,40 @@ def host_names_this_pi(host_header: str) -> bool:
     Origin == Host alone is beaten by DNS rebinding: a page on a name the
     attacker re-points at the Pi sends matching values for both.
     """
-    host = normalize_authority(host_header, "http")
-    host = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-    host = host.strip("[]")
+    host = host_from_authority(host_header)
+    if host is None:
+        return False
     try:
         ipaddress.ip_address(host)
         return True
     except ValueError:
         pass
     own = socket.gethostname().lower()
-    return host in {"localhost", own, f"{own}.local"}
+    return host in {"localhost", own, f"{own}.local"} | configured_allowed_hosts()[0]
+
+
+def host_from_authority(authority: str) -> str | None:
+    """The lower-case host of a Host header value, or None when malformed.
+
+    An IPv6 literal must be bracketed ("[fe80::1]:8088"); the port, when
+    present, must be digits.  A DNS name loses one trailing dot.
+    """
+    authority = (authority or "").strip().lower()
+    if authority.startswith("["):
+        inner, bracket, rest = authority[1:].partition("]")
+        if not bracket or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+            return None
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return None
+        return inner
+    host, colon, port = authority.partition(":")
+    if colon and (not port.isdigit()):
+        return None
+    if host.endswith("."):
+        host = host[:-1]
+    return host or None
 
 
 def presented_token(headers: Any) -> str:
@@ -3412,6 +3480,13 @@ def main() -> int:
         if configured_ui_token()
         else "no authentication (INSTALLATION_UI_TOKEN unset)"
     )
+    _, rejected_hosts = configured_allowed_hosts()
+    if rejected_hosts:
+        print(
+            "INSTALLATION_UI_ALLOWED_HOSTS: ignoring entries that are not exact "
+            f"DNS names: {', '.join(rejected_hosts)}",
+            flush=True,
+        )
     print(
         f"installation UI listening on http://{host}:{port} - {guard}",
         flush=True,

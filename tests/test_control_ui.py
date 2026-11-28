@@ -1184,6 +1184,58 @@ def test_origin_matching_handles_absent_null_and_default_ports(monkeypatch) -> N
     assert same_site("http://pi:8088", "pi:8088") is True
 
 
+def test_allowed_hosts_accept_listed_dns_aliases(monkeypatch) -> None:
+    monkeypatch.setattr(web_ui.socket, "gethostname", lambda: "pi")
+    monkeypatch.setenv(
+        "INSTALLATION_UI_ALLOWED_HOSTS", " Preamp.LAN , pi.tailnet.ts.net.,,"
+    )
+    same_site = web_ui.origin_is_same_site
+    assert same_site("http://preamp.lan:8088", "preamp.lan:8088") is True
+    assert same_site("http://PREAMP.lan:8088", "Preamp.Lan:8088") is True
+    assert same_site("http://pi.tailnet.ts.net:8088", "pi.tailnet.ts.net:8088") is True
+    # Origin must still match Host: a foreign page or another port is refused.
+    assert same_site("http://evil.example", "preamp.lan:8088") is False
+    assert same_site("http://preamp.lan:8089", "preamp.lan:8088") is False
+    assert same_site("http://preamp.lan", "preamp.lan:8088") is False
+    # Names nobody listed are still the DNS-rebinding case.
+    assert same_site("http://other.lan:8088", "other.lan:8088") is False
+    assert same_site("http://sub.preamp.lan:8088", "sub.preamp.lan:8088") is False
+    # The built-in names keep working alongside the list.
+    assert same_site("http://pi.local:8088", "pi.local:8088") is True
+    assert same_site("http://[::1]:8088", "[::1]:8088") is True
+
+
+def test_allowed_hosts_reject_malformed_entries(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "INSTALLATION_UI_ALLOWED_HOSTS",
+        "*.lan,http://pi.lan,pi.lan:8088,pi.lan/x,-bad.lan,a..b,192.168.1.5,[::1],ok.lan",
+    )
+    allowed, rejected = web_ui.configured_allowed_hosts()
+    assert allowed == {"ok.lan"}
+    assert rejected == [
+        "*.lan", "http://pi.lan", "pi.lan:8088", "pi.lan/x", "-bad.lan", "a..b",
+        "192.168.1.5", "[::1]",
+    ]
+    monkeypatch.delenv("INSTALLATION_UI_ALLOWED_HOSTS")
+    assert web_ui.configured_allowed_hosts() == (set(), [])
+
+
+def test_host_header_parsing_handles_ports_and_bracketed_ipv6() -> None:
+    parse = web_ui.host_from_authority
+    assert parse("Pi.LAN:8088") == "pi.lan"
+    assert parse("pi.lan.") == "pi.lan"
+    assert parse("[FE80::1]:8088") == "fe80::1"
+    assert parse("[::1]") == "::1"
+    assert parse("[::1]x") is None
+    assert parse("[::1]:") is None
+    assert parse("[not-ipv6]:80") is None
+    assert parse("[::1") is None
+    assert parse("fe80::1") is None
+    assert parse("pi.lan:abc") is None
+    assert parse("") is None
+    assert parse(":8088") is None
+
+
 def test_oversized_body_is_refused_rather_than_buffered() -> None:
     oversized = web_ui.MAX_REQUEST_BODY_BYTES + 1
     handler = _post("/api/audio", body=b"{}", declared_length=oversized)
