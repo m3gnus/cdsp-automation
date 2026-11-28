@@ -300,6 +300,36 @@ mute state.
 
 **Note:** The parameter ids and values are for the MOTU UltraLite mk5, taken from CueMix 5's `dev.js`. Other MOTU models may use different parameters - check that model's `dev_*.js` in CueMix 5.
 
+### Troubleshooting: silent MOTU, playback stuck at `hw_ptr: 0`
+
+**Symptom:**
+- Playback is silent while CamillaDSP reports it is running and logs `PB: device stalled`.
+- `/proc/asound/UltraLitemk5/pcm0p/sub0/status` shows `state: RUNNING` with `hw_ptr: 0` that never moves.
+
+**Cause on Linux 6.12.115:** a kernel regression, not this repo.
+- The `snd-usb-audio` change "ALSA: usb-audio: Prevent excessive number of frames" (upstream `ef5749ef8b30`, rpi-6.12.y `81e4b0009f2a`) checks the frames per URB against the wrong limit.
+- On the mk5's implicit-feedback endpoint at 192 kHz / 10 ch, playback URBs are then never filled.
+- "Use the right limit for PCM OOB check" (upstream `70b4db7d2581`, rpi-6.12.y `2342577f08c7`) fixes it. Raspberry Pi kernels have the fix from 6.12.117.
+
+**Check:** stop `cdsp-source-switcher` and `camilladsp`, then play silence straight to the card while you watch `hw_ptr`:
+
+```bash
+aplay -D hw:UltraLitemk5 -f S24_3LE -c 10 -r 192000 /dev/zero
+```
+
+**Fix:** boot an older kernel until 6.12.117 or newer is installed. Copy the kernel image and initramfs from `/boot` to `/boot/firmware`, then add these lines to `/boot/firmware/config.txt`:
+
+```
+kernel=kernel_2712_6.12.109.img
+initramfs initramfs_2712_6.12.109 followkernel
+```
+
+Remove them again once a fixed kernel is installed. While the lines are in place, apt kernel upgrades do not take effect.
+
+Two things that look like faults but are not:
+- `Capture: Status: Stop` in `/proc/asound/UltraLitemk5/stream0` is normal. It describes the capture substream, which CamillaDSP does not open, not the implicit-feedback endpoint that playback uses.
+- A desktop PulseAudio can grab the MOTU at boot, so CamillaDSP's first open fails with `EBUSY`. The installer adds `/etc/udev/rules.d/89-cdsp-pulse-ignore-motu.rules`, which tells PulseAudio to leave the MOTU alone.
+
 ### MOTU main output volume (control UI)
 
 The control UI's "MOTU main output" card replaces CueMix 5's main volume knob,
