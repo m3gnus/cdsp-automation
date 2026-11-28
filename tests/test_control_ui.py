@@ -1767,3 +1767,47 @@ def test_page_falls_back_to_polling_without_the_stream() -> None:
     assert 'new EventSource("/api/events")' in page
     assert "if (document.hidden || liveConnected) return;" in page
     assert "if (document.hidden) stopLive(); else { startLive(); refresh(); }" in page
+
+
+def _css_rule(page: str, selector: str, start: int = 0) -> str:
+    index = page.index(selector + " {", start)
+    return page[index : page.index("}", index)]
+
+
+def test_eq_plot_maps_touch_through_the_svg_transform_and_lets_the_page_scroll() -> None:
+    page = web_ui.HTML
+    # Pointer coordinates go through the SVG's inverse screen transform, and
+    # the drag is ignored when the browser has no transform to give.
+    assert "svg.getScreenCTM()" in page
+    assert "p.matrixTransform(ctm.inverse())" in page
+    assert "if (!ctm) return;" in page
+    assert "if (!Number.isFinite(x) || !Number.isFinite(y)) return;" in page
+    assert "getBoundingClientRect(), x=(e.clientX-rect.left)*900/rect.width" not in page
+    # Sized by the viewBox aspect ratio, so there is no letterbox to skew it.
+    assert 'viewBox="0 0 900 360"' in page
+    plot = _css_rule(page, ".eq-plot")
+    assert "aspect-ratio: 900 / 360" in plot
+    assert "min-height" not in plot
+    # Only the handles stop touch scrolling; the rest of the plot scrolls.
+    assert "touch-action" not in plot
+    assert "touch-action: none" in _css_rule(page, ".eq-handle")
+    # The band number drawn over a handle must not swallow the touch.
+    assert 'text-anchor="middle" pointer-events="none"' in page
+
+
+def test_narrow_screens_wrap_eq_source_volume_and_diagnostics_rows() -> None:
+    page = web_ui.HTML
+    narrow = page.index("@media (max-width: 560px) {")
+    block = page[narrow : page.index("\n    }\n", narrow)]
+    assert ".eq-band { grid-template-columns: repeat(3, minmax(0, 1fr)); }" in block
+    assert ".eq-band .eq-type { grid-column: 2 / -1; }" in block
+    assert ".eq-band > .row { grid-column: 1 / -1; }" in block
+    # Source volumes: the name gets its own line and the Forget action keeps
+    # an auto-sized column, so it is never clipped off the card.
+    assert ".sv-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }" in block
+    assert ".sv-grid .sv-name { grid-column: 1 / -1;" in block
+    assert '<div class="sv-name">${esc(item.label)}</div>' in page
+    assert "data-sv-forget=" in page
+    # Diagnostics details drop beneath their titles and wrap long text.
+    assert ".diag-row { grid-template-columns: 18px minmax(0, 1fr); }" in block
+    assert ".diag-row > :nth-child(3) { grid-column: 2; overflow-wrap: anywhere; }" in block
