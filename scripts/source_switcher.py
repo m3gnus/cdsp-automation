@@ -197,6 +197,8 @@ def iso226_capability_available() -> bool:
 
 
 METER_FRAME_HEADER = bytes.fromhex("17700000")
+# RFC 6455 close frame opcode (websocket.ABNF.OPCODE_CLOSE).
+WS_OPCODE_CLOSE = 0x8
 
 
 def _is_timeout(exc: Exception) -> bool:
@@ -292,16 +294,22 @@ class MotuConnection:
                 return
             try:
                 self.ws.settimeout(remaining if state_dump else 0.05)
-                _opcode, data = self.ws.recv_data(control_frame=True)
+                opcode, data = self.ws.recv_data(control_frame=True)
             except Exception as exc:
                 if _is_timeout(exc):
                     return
                 self.close()
                 self.log_error(f"MOTU read failed: {exc}")
                 return
-            # MOTU frames are binary. A text frame here is never valid; encoding
-            # it as UTF-8 would corrupt any byte >= 0x80 (multi-byte), so decode
-            # 1:1 via latin-1 to preserve raw bytes.
+            if opcode == WS_OPCODE_CLOSE:
+                # The device dropped us (usually for another client): what it
+                # pushed earlier no longer describes it.
+                self.close()
+                self.log_error("MOTU closed the connection")
+                return
+            # MOTU frames are binary; text and control frames carry no state.
+            if opcode != motu_volume.OPCODE_BINARY:
+                continue
             payload = (
                 data.encode("latin-1") if isinstance(data, str) else bytes(data or b"")
             )
@@ -1227,7 +1235,11 @@ def ensure_current_speaker_audio_eq(cdsp: CamillaClient, current_speaker: str) -
 
 
 def _owns_motu_clock() -> bool:
-    return _motu is not None and SOURCE_MOTU_CLOCK not in {"0", "false", "no", "off"}
+    if _motu is None:
+        return False
+    if isinstance(SOURCE_MOTU_CLOCK, str):
+        return SOURCE_MOTU_CLOCK.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(SOURCE_MOTU_CLOCK)
 
 
 def _output_drain_times(config: object) -> tuple[float, float]:
