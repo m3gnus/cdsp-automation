@@ -284,6 +284,52 @@ def test_a_malformed_request_file_is_refused_by_the_switcher_too() -> None:
     assert device.sent == []
 
 
+def test_an_absent_request_queue_takes_nothing() -> None:
+    assert not motu_volume.REQUEST_PATH.exists()
+    assert motu_volume.take_request() is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"{not json", b'{"id": "\xff"}', b"\xff\xfe", b"[1, 2]", b'"text"', b"42"],
+)
+def test_a_malformed_request_file_is_taken_as_the_malformed_sentinel(
+    raw: bytes,
+) -> None:
+    motu_volume.REQUEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    motu_volume.REQUEST_PATH.write_bytes(raw)
+    assert motu_volume.take_request() == {"id": None}
+    assert not motu_volume.REQUEST_PATH.exists()
+    assert list(motu_volume.REQUEST_PATH.parent.glob("*.claim.*")) == []
+
+
+def test_a_request_published_right_after_the_claim_is_kept_for_the_next_take() -> None:
+    directory = motu_volume.REQUEST_PATH.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    motu_volume.REQUEST_PATH.write_text('{"id": "old"}')
+    real_replace = os.replace
+
+    def claim_then_publish(src, dst):
+        real_replace(src, dst)
+        # The UI publishes a newer request between the claim and the read.
+        motu_volume.REQUEST_PATH.write_text('{"id": "new"}')
+
+    with mock.patch.object(motu_volume.os, "replace", claim_then_publish):
+        assert motu_volume.take_request() == {"id": "old"}
+    assert motu_volume.take_request() == {"id": "new"}
+    assert motu_volume.take_request() is None
+    assert list(directory.glob("*.claim.*")) == []
+
+
+def test_an_orphaned_claim_is_never_replayed() -> None:
+    directory = motu_volume.REQUEST_PATH.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    orphan = directory / f".{motu_volume.REQUEST_PATH.name}.claim.1.dead"
+    orphan.write_text('{"id": "orphan"}')
+    assert motu_volume.take_request() is None
+    assert orphan.exists()
+
+
 # ----------------------------------------------- request -> switcher -> status
 
 
