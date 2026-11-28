@@ -297,6 +297,39 @@ def validate_config(path: Path) -> tuple[bool, str]:
     return False, lines[-1] if lines else f"exit {result.returncode}"
 
 
+def check_operator_config(
+    profile: dict[str, Any], source: str, config_dir: Path
+) -> Check:
+    """Check one operator config the way the switcher loads it, active or not.
+
+    The switcher refuses a transition onto an operator config that is missing,
+    unreadable, lacks the profile's native devices.volume_limit or fails
+    camilladsp -c, so an inactive source with any of those is a failure now
+    rather than when someone switches to it.
+    """
+    from speaker_config import load_yaml_mapping, require_config_volume_limit
+    from speaker_profiles import operator_config_for_source
+
+    name = f"Operator config {source}"
+    filename = operator_config_for_source(profile["id"], source)
+    if not filename:
+        return Check("Configs", name, FAIL, f"{source} is not mapped to a config")
+    path = config_dir / filename
+    try:
+        config = load_yaml_mapping(path, f"operator config {profile['id']}")
+        limit = require_config_volume_limit(
+            config, profile, label=f"operator config {path.name}"
+        )
+    except FileNotFoundError:
+        return Check("Configs", name, FAIL, f"missing: {path}")
+    except (OSError, ValueError) as exc:
+        return Check("Configs", name, FAIL, str(exc))
+    valid, detail = validate_config(path)
+    if not valid:
+        return Check("Configs", name, FAIL, f"{filename}: {detail}")
+    return Check("Configs", name, OK, f"{filename}: {detail}, ceiling {limit:+.1f} dB")
+
+
 def check_configs(live: dict[str, Any], env: dict[str, str]) -> list[Check]:
     from speaker_config import profile_catalog
     from speaker_profiles import (
@@ -349,14 +382,18 @@ def check_configs(live: dict[str, Any], env: dict[str, str]) -> list[Check]:
                 "available" if entry.get("available") else entry.get("reason") or "not installed",
             )
         )
+        operator_configs = entry.get("operator_config") or {}
         for source in entry.get("supported_sources") or []:
+            if operator_configs:
+                checks.append(check_operator_config(entry, source, config_dir))
+                continue
             base = settings.SOURCE_BASE_DIR / f"{source}.yml"
             checks.append(
                 Check(
                     "Configs",
                     f"Source base {source}",
-                    OK if base.is_file() or entry.get("operator_config") else FAIL,
-                    str(base) if base.is_file() else "operator config" if entry.get("operator_config") else f"missing: {base}",
+                    OK if base.is_file() else FAIL,
+                    str(base) if base.is_file() else f"missing: {base}",
                 )
             )
     config_file = live.get("config_file")
