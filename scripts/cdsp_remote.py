@@ -171,6 +171,24 @@ def connect_to_camilladsp() -> CamillaClient:
     return candidate
 
 
+def invalidate_cdsp(client: CamillaClient) -> None:
+    """Drop a client whose connection failed; the next key action reconnects.
+
+    A client can keep reporting connected after its websocket broke, so the
+    caller discards it on any Camilla failure instead of trusting
+    ``is_connected()``.  The failed request itself is never replayed: a lost
+    reply leaves a write or toggle ambiguous.
+    """
+    global cdsp
+
+    try:
+        client.disconnect()
+    except Exception:
+        pass
+    if cdsp is client:
+        cdsp = None
+
+
 def ensure_cdsp_connected() -> CamillaClient:
     """Return a connected CamillaDSP client, recreating it after failures."""
     global cdsp
@@ -221,9 +239,13 @@ def adjust_volume(change: float) -> None:
             # A ceiling below the usual floor still wins; clamping up to
             # VOLUME_MIN afterwards would hand back the volume just refused.
             minimum = min(VOLUME_MIN, maximum)
-            current_volume = client.volume.main_volume()
-            new_volume = max(minimum, min(maximum, current_volume + change))
-            client.volume.set_main_volume(new_volume)
+            try:
+                current_volume = client.volume.main_volume()
+                new_volume = max(minimum, min(maximum, current_volume + change))
+                client.volume.set_main_volume(new_volume)
+            except Exception:
+                invalidate_cdsp(client)
+                raise
         print(f"Volume: {new_volume:.1f} dB", flush=True)
     except Exception as exc:
         print(f"Error adjusting volume: {exc}", flush=True)
@@ -234,8 +256,12 @@ def toggle_mute() -> None:
     try:
         client = ensure_cdsp_connected()
         with audio_control_lock(AUDIO_CONTROL_LOCK_PATH):
-            is_muted = client.volume.main_mute()
-            client.volume.set_main_mute(not is_muted)
+            try:
+                is_muted = client.volume.main_mute()
+                client.volume.set_main_mute(not is_muted)
+            except Exception:
+                invalidate_cdsp(client)
+                raise
         print(f"Mute: {'ON' if not is_muted else 'OFF'}", flush=True)
     except Exception as exc:
         print(f"Error toggling mute: {exc}", flush=True)
@@ -368,8 +394,12 @@ def adjust_motu_volume(change: float) -> None:
 def show_status() -> None:
     try:
         client = ensure_cdsp_connected()
-        volume = client.volume.main_volume()
-        muted = client.volume.main_mute()
+        try:
+            volume = client.volume.main_volume()
+            muted = client.volume.main_mute()
+        except Exception:
+            invalidate_cdsp(client)
+            raise
         bass, treble = get_current_tone()
         print(
             f"Status: Volume={volume:.1f}dB, "
