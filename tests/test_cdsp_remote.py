@@ -284,5 +284,39 @@ class RemoteVolumeCeilingTests(unittest.TestCase):
                 toggle.join(5)
         self.assertFalse(state["muted"])
 
+    def test_lost_toggle_reply_discards_the_client_without_retrying(self) -> None:
+        # The websocket broke, but the stale client still claims a connection.
+        stale = mock.Mock()
+        stale.is_connected.return_value = True
+        stale.volume.main_mute.return_value = False
+        stale.volume.set_main_mute.side_effect = ConnectionError("reply lost")
+        fresh = mock.Mock()
+        fresh.is_connected.return_value = True
+        fresh.volume.main_mute.return_value = False
+        with (
+            mock.patch.object(
+                cdsp_remote, "CamillaClient", side_effect=[stale, fresh]
+            ),
+            mock.patch.object(
+                cdsp_remote, "audio_control_lock", return_value=nullcontext()
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            cdsp_remote.toggle_mute()
+            self.assertIn("Error toggling mute", output.getvalue())
+            # An ambiguous toggle is never replayed; the client is dropped.
+            stale.volume.set_main_mute.assert_called_once_with(True)
+            stale.disconnect.assert_called_once()
+            self.assertIsNone(cdsp_remote.cdsp)
+
+            cdsp_remote.toggle_mute()
+
+        fresh.connect.assert_called_once()
+        fresh.volume.set_main_mute.assert_called_once_with(True)
+        stale.volume.set_main_mute.assert_called_once()
+        self.assertIs(cdsp_remote.cdsp, fresh)
+        self.assertIn("Mute: ON", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
