@@ -111,6 +111,50 @@ def configured_ui_token() -> str:
     return os.environ.get("INSTALLATION_UI_TOKEN", "").strip()
 
 
+# One DNS label: letters, digits and inner hyphens, at most 63 characters.
+DNS_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def parse_allowed_host(entry: str) -> str | None:
+    """An INSTALLATION_UI_ALLOWED_HOSTS entry as a lower-case exact DNS name.
+
+    None for anything that is not a plain name: a URL, a port, a wildcard, an
+    IP literal (those are accepted anyway) or a malformed label.
+    """
+    name = (entry or "").strip().lower()
+    if name.endswith("."):
+        name = name[:-1]
+    if not name or len(name) > 253:
+        return None
+    if not all(DNS_LABEL_PATTERN.match(label) for label in name.split(".")):
+        return None
+    try:
+        ipaddress.ip_address(name)
+        return None
+    except ValueError:
+        return name
+
+
+def configured_allowed_hosts() -> tuple[set[str], list[str]]:
+    """Extra names the UI answers to, and the entries that were rejected.
+
+    INSTALLATION_UI_ALLOWED_HOSTS is a comma-separated list of exact DNS names
+    (a router name such as preamp.lan, a Tailscale MagicDNS name).  Nothing is
+    inferred from DNS: only names the operator listed are trusted.
+    """
+    allowed: set[str] = set()
+    rejected: list[str] = []
+    for entry in os.environ.get("INSTALLATION_UI_ALLOWED_HOSTS", "").split(","):
+        if not entry.strip():
+            continue
+        name = parse_allowed_host(entry)
+        if name is None:
+            rejected.append(entry.strip())
+        else:
+            allowed.add(name)
+    return allowed, rejected
+
+
 HOST = ui_bind_host()
 PORT = ui_bind_port()
 CDSP_ENV = ENV_FILE
@@ -145,6 +189,8 @@ SOURCE_CHOICES = {
     "analog": "Analog",
 }
 
+# Only the engine, the switcher and this UI count towards the header's health
+# dot; everything else is optional on a given installation.
 SERVICE_CATALOG: dict[str, dict[str, Any]] = {
     UI_SERVICE: {
         "label": "Control UI",
@@ -161,7 +207,7 @@ SERVICE_CATALOG: dict[str, dict[str, Any]] = {
     "camillagui.service": {
         "label": "CamillaDSP GUI",
         "group": "Audio",
-        "required": True,
+        "required": False,
         "controls": ["start", "restart", "stop"],
     },
     "cdsp-source-switcher.service": {
@@ -173,13 +219,13 @@ SERVICE_CATALOG: dict[str, dict[str, Any]] = {
     "cdsp-trigger.service": {
         "label": "Amp trigger",
         "group": "Automation",
-        "required": True,
+        "required": False,
         "controls": ["start", "restart", "stop"],
     },
     "cdsp-remote.service": {
         "label": "HID remote",
         "group": "Automation",
-        "required": True,
+        "required": False,
         "controls": ["start", "restart", "stop"],
     },
     "lyrionmusicserver.service": {
@@ -188,11 +234,25 @@ SERVICE_CATALOG: dict[str, dict[str, Any]] = {
         "required": False,
         "controls": ["start", "restart", "stop"],
     },
+    # Receivers are optional and site-specific: status and logs only, so the
+    # diagnostics view never widens what the UI may do to them.
+    "shairport-sync.service": {
+        "label": "AirPlay receiver",
+        "group": "Playback",
+        "required": False,
+        "controls": [],
+    },
+    "raspotify.service": {
+        "label": "Spotify receiver",
+        "group": "Playback",
+        "required": False,
+        "controls": [],
+    },
     "squeezelite-main.service": {
         "label": "Main six-channel player",
         "group": "Playback",
-        "required": True,
-        "controls": ["start", "restart", "stop"],
+        "required": False,
+        "controls": [],
     },
 }
 
@@ -455,7 +515,7 @@ HTML = r"""<!doctype html>
 
     /* ---------- Sound ---------- */
     .audio-layout { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(280px, .8fr); gap: 18px; }
-    .eq-plot { width: 100%; min-height: 340px; display: block; touch-action: none; user-select: none; background: transparent; border: 1px solid var(--line); border-radius: 10px; }
+    .eq-plot { width: 100%; height: auto; aspect-ratio: 900 / 360; display: block; user-select: none; background: transparent; border: 1px solid var(--line); border-radius: 10px; }
     .eq-grid-line { stroke: var(--line); stroke-width: 1; }
     .eq-zero { stroke: var(--line2); stroke-width: 1.4; }
     .eq-curve { fill: none; stroke: var(--accent); stroke-width: 2.6; }
@@ -463,7 +523,7 @@ HTML = r"""<!doctype html>
     .eq-band-curve.selected { stroke-width: 2.2; opacity: .95; }
     .eq-band.selected { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
     .eq-fill { fill: url(#eqFill); opacity: .16; }
-    .eq-handle { stroke: var(--bg); stroke-width: 3; cursor: grab; }
+    .eq-handle { stroke: var(--bg); stroke-width: 3; cursor: grab; touch-action: none; }
     .eq-handle:active { cursor: grabbing; }
     .eq-axis { fill: var(--muted); font: 12px var(--mono); }
     .eq-band-list { display: grid; gap: 8px; margin-top: 14px; }
@@ -569,8 +629,15 @@ HTML = r"""<!doctype html>
       .val.big { font-size: 26px; }
       .volume { grid-template-columns: 1fr; }
       .volume .num { width: 100%; }
-      .eq-band { grid-template-columns: auto 1fr 1fr; }
-      .eq-band .eq-type { grid-column: span 2; }
+      .eq-band { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .eq-band .eq-power { grid-column: 1; }
+      .eq-band .eq-type { grid-column: 2 / -1; }
+      .eq-band > .row { grid-column: 1 / -1; }
+      .sv-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+      .sv-grid .h:first-child { display: none; }
+      .sv-grid .sv-name { grid-column: 1 / -1; margin-top: 4px; overflow-wrap: anywhere; }
+      .diag-row { grid-template-columns: 18px minmax(0, 1fr); }
+      .diag-row > :nth-child(3) { grid-column: 2; overflow-wrap: anywhere; }
       .svc-row { grid-template-columns: minmax(0,1fr) auto; }
       .svc-row > :last-child { grid-column: 1 / -1; }
     }
@@ -1010,7 +1077,7 @@ HTML = r"""<!doctype html>
         ${eqGuideShade()}${eqRegionStrip()}
         ${bandCurves}${markers}
         <path class="eq-fill" d="${fill}"/><path class="eq-curve" d="${curve}"/>
-        ${section.bands.map((b,i) => {const y=eqY(eqSupportsGain(b)?b.gain:0);return `<g opacity="${b.enabled && section.enabled && (eqSoloBand==null||eqSoloBand===i) ? 1 : .25}"><circle class="eq-handle" data-eq-handle="${i}" cx="${eqX(b.freq)}" cy="${y}" r="${selectedEqBand===i?14:12}" fill="${EQ_COLORS[i%EQ_COLORS.length]}"/><text x="${eqX(b.freq)}" y="${y+4}" text-anchor="middle" fill="#fbf3ea" font-size="11" font-weight="700">${i+1}</text></g>`;}).join("")}`;
+        ${section.bands.map((b,i) => {const y=eqY(eqSupportsGain(b)?b.gain:0);return `<g opacity="${b.enabled && section.enabled && (eqSoloBand==null||eqSoloBand===i) ? 1 : .25}"><circle class="eq-handle" data-eq-handle="${i}" cx="${eqX(b.freq)}" cy="${y}" r="${selectedEqBand===i?14:12}" fill="${EQ_COLORS[i%EQ_COLORS.length]}"/><text x="${eqX(b.freq)}" y="${y+4}" text-anchor="middle" pointer-events="none" fill="#fbf3ea" font-size="11" font-weight="700">${i+1}</text></g>`;}).join("")}`;
       svg.onpointerdown = e => {
         const handle = e.target.closest && e.target.closest("[data-eq-handle]");
         if (!handle) return;
@@ -1018,7 +1085,14 @@ HTML = r"""<!doctype html>
       };
       svg.onpointermove = e => {
         if (draggedBand == null) return;
-        const rect = svg.getBoundingClientRect(), x=(e.clientX-rect.left)*900/rect.width, y=(e.clientY-rect.top)*360/rect.height;
+        // Map through the SVG's own screen transform, so letterboxing, borders
+        // and CSS scaling cannot skew the drag.  Without one, ignore the event.
+        const ctm = svg.getScreenCTM && svg.getScreenCTM();
+        if (!ctm) return;
+        let point;
+        try { const p = svg.createSVGPoint(); p.x = e.clientX; p.y = e.clientY; point = p.matrixTransform(ctm.inverse()); } catch (err) { return; }
+        const x = point.x, y = point.y;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
         const band = audioState.bands[draggedBand];
         // Shift = fine adjustment: approach the pointer instead of jumping to it.
         const targetFreq = eqFreq(x);
@@ -1705,7 +1779,7 @@ HTML = r"""<!doctype html>
           const live = sv.live === key;
           const dis = live ? "disabled" : "";
           const remembered = item.cdsp_db != null || item.motu_db != null;
-          return `<div>${esc(item.label)}</div>
+          return `<div class="sv-name">${esc(item.label)}</div>
             <input class="num" type="number" step="0.5" min="-80" max="0" placeholder="—" value="${svDb(item.cdsp_db)}" data-sv-source="${esc(key)}" data-sv-key="cdsp_db" ${dis} aria-label="${esc(item.label)} CamillaDSP start level">
             <input class="num" type="number" step="1" min="-100" max="0" placeholder="—" value="${item.motu_db == null ? "" : Number(item.motu_db).toFixed(0)}" data-sv-source="${esc(key)}" data-sv-key="motu_db" ${dis} aria-label="${esc(item.label)} MOTU start level">
             ${live ? `<span class="live">● live</span>` : `<button class="btn sm ghost" data-sv-forget="${esc(key)}" ${remembered ? "" : "disabled"}>Forget</button>`}`;
@@ -3064,16 +3138,40 @@ def host_names_this_pi(host_header: str) -> bool:
     Origin == Host alone is beaten by DNS rebinding: a page on a name the
     attacker re-points at the Pi sends matching values for both.
     """
-    host = normalize_authority(host_header, "http")
-    host = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-    host = host.strip("[]")
+    host = host_from_authority(host_header)
+    if host is None:
+        return False
     try:
         ipaddress.ip_address(host)
         return True
     except ValueError:
         pass
     own = socket.gethostname().lower()
-    return host in {"localhost", own, f"{own}.local"}
+    return host in {"localhost", own, f"{own}.local"} | configured_allowed_hosts()[0]
+
+
+def host_from_authority(authority: str) -> str | None:
+    """The lower-case host of a Host header value, or None when malformed.
+
+    An IPv6 literal must be bracketed ("[fe80::1]:8088"); the port, when
+    present, must be digits.  A DNS name loses one trailing dot.
+    """
+    authority = (authority or "").strip().lower()
+    if authority.startswith("["):
+        inner, bracket, rest = authority[1:].partition("]")
+        if not bracket or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+            return None
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return None
+        return inner
+    host, colon, port = authority.partition(":")
+    if colon and (not port.isdigit()):
+        return None
+    if host.endswith("."):
+        host = host[:-1]
+    return host or None
 
 
 def presented_token(headers: Any) -> str:
@@ -3460,6 +3558,13 @@ def main() -> int:
         if configured_ui_token()
         else "no authentication (INSTALLATION_UI_TOKEN unset)"
     )
+    _, rejected_hosts = configured_allowed_hosts()
+    if rejected_hosts:
+        print(
+            "INSTALLATION_UI_ALLOWED_HOSTS: ignoring entries that are not exact "
+            f"DNS names: {', '.join(rejected_hosts)}",
+            flush=True,
+        )
     print(
         f"installation UI listening on http://{host}:{port} - {guard}",
         flush=True,

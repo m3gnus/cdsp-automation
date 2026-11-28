@@ -12,7 +12,7 @@ unit loads with `EnvironmentFile=`: `CDSP_HOST`, `CDSP_PORT`,
 `SOURCE_VOLUME_MEMORY`, `REMOTE_NAME`,
 `REMOTE_VOLUME_MIN`/`MAX`, `AIRPLAY_VOLUME_MIN_DB`/`MAX_DB`,
 `AIRPLAY_INTERRUPTED_LMS_PLAYERS`, `SPOTIFY_ALSA_DEVICE`, `SITE_NAME` and
-`INSTALLATION_UI_HOST`/`PORT`/`TOKEN`. Other keys in the file are ignored.
+`INSTALLATION_UI_HOST`/`PORT`/`TOKEN`/`ALLOWED_HOSTS`. Other keys in the file are ignored.
 The AirPlay callback copy in `/usr/local/libexec` gets `settings.py` beside it.
 
 ## Speaker-profile contract
@@ -566,7 +566,12 @@ configuration:
   what stops a page on some other site using a LAN browser as a confused
   deputy for the whole audio stack. A request with *no* `Origin` is a
   non-browser client (`curl`, a shell script) and stays allowed, so existing
-  scripted callers keep working.
+  scripted callers keep working. `Origin` must also equal `Host`, and `Host`
+  must name this machine (an IP literal, `localhost`, the hostname,
+  `<hostname>.local`, or an exact DNS name listed in
+  `INSTALLATION_UI_ALLOWED_HOSTS`), because a matching pair alone is beaten by
+  DNS rebinding. Allowed-host entries are lower-cased; URLs, ports, wildcards,
+  IP literals and malformed names are ignored and named in the startup log.
 - **Body bounds and timeouts.** `Content-Length` is validated before a single
   byte of a body is read: an undeclared length (`Transfer-Encoding: chunked`)
   is `411`, a malformed or negative one is `400`, and anything over

@@ -1184,6 +1184,58 @@ def test_origin_matching_handles_absent_null_and_default_ports(monkeypatch) -> N
     assert same_site("http://pi:8088", "pi:8088") is True
 
 
+def test_allowed_hosts_accept_listed_dns_aliases(monkeypatch) -> None:
+    monkeypatch.setattr(web_ui.socket, "gethostname", lambda: "pi")
+    monkeypatch.setenv(
+        "INSTALLATION_UI_ALLOWED_HOSTS", " Preamp.LAN , pi.tailnet.ts.net.,,"
+    )
+    same_site = web_ui.origin_is_same_site
+    assert same_site("http://preamp.lan:8088", "preamp.lan:8088") is True
+    assert same_site("http://PREAMP.lan:8088", "Preamp.Lan:8088") is True
+    assert same_site("http://pi.tailnet.ts.net:8088", "pi.tailnet.ts.net:8088") is True
+    # Origin must still match Host: a foreign page or another port is refused.
+    assert same_site("http://evil.example", "preamp.lan:8088") is False
+    assert same_site("http://preamp.lan:8089", "preamp.lan:8088") is False
+    assert same_site("http://preamp.lan", "preamp.lan:8088") is False
+    # Names nobody listed are still the DNS-rebinding case.
+    assert same_site("http://other.lan:8088", "other.lan:8088") is False
+    assert same_site("http://sub.preamp.lan:8088", "sub.preamp.lan:8088") is False
+    # The built-in names keep working alongside the list.
+    assert same_site("http://pi.local:8088", "pi.local:8088") is True
+    assert same_site("http://[::1]:8088", "[::1]:8088") is True
+
+
+def test_allowed_hosts_reject_malformed_entries(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "INSTALLATION_UI_ALLOWED_HOSTS",
+        "*.lan,http://pi.lan,pi.lan:8088,pi.lan/x,-bad.lan,a..b,192.168.1.5,[::1],ok.lan",
+    )
+    allowed, rejected = web_ui.configured_allowed_hosts()
+    assert allowed == {"ok.lan"}
+    assert rejected == [
+        "*.lan", "http://pi.lan", "pi.lan:8088", "pi.lan/x", "-bad.lan", "a..b",
+        "192.168.1.5", "[::1]",
+    ]
+    monkeypatch.delenv("INSTALLATION_UI_ALLOWED_HOSTS")
+    assert web_ui.configured_allowed_hosts() == (set(), [])
+
+
+def test_host_header_parsing_handles_ports_and_bracketed_ipv6() -> None:
+    parse = web_ui.host_from_authority
+    assert parse("Pi.LAN:8088") == "pi.lan"
+    assert parse("pi.lan.") == "pi.lan"
+    assert parse("[FE80::1]:8088") == "fe80::1"
+    assert parse("[::1]") == "::1"
+    assert parse("[::1]x") is None
+    assert parse("[::1]:") is None
+    assert parse("[not-ipv6]:80") is None
+    assert parse("[::1") is None
+    assert parse("fe80::1") is None
+    assert parse("pi.lan:abc") is None
+    assert parse("") is None
+    assert parse(":8088") is None
+
+
 def test_oversized_body_is_refused_rather_than_buffered() -> None:
     oversized = web_ui.MAX_REQUEST_BODY_BYTES + 1
     handler = _post("/api/audio", body=b"{}", declared_length=oversized)
@@ -1715,3 +1767,122 @@ def test_page_falls_back_to_polling_without_the_stream() -> None:
     assert 'new EventSource("/api/events")' in page
     assert "if (document.hidden || liveConnected) return;" in page
     assert "if (document.hidden) stopLive(); else { startLive(); refresh(); }" in page
+
+
+def _css_rule(page: str, selector: str, start: int = 0) -> str:
+    index = page.index(selector + " {", start)
+    return page[index : page.index("}", index)]
+
+
+def test_eq_plot_maps_touch_through_the_svg_transform_and_lets_the_page_scroll() -> None:
+    page = web_ui.HTML
+    # Pointer coordinates go through the SVG's inverse screen transform, and
+    # the drag is ignored when the browser has no transform to give.
+    assert "svg.getScreenCTM()" in page
+    assert "p.matrixTransform(ctm.inverse())" in page
+    assert "if (!ctm) return;" in page
+    assert "if (!Number.isFinite(x) || !Number.isFinite(y)) return;" in page
+    assert "getBoundingClientRect(), x=(e.clientX-rect.left)*900/rect.width" not in page
+    # Sized by the viewBox aspect ratio, so there is no letterbox to skew it.
+    assert 'viewBox="0 0 900 360"' in page
+    plot = _css_rule(page, ".eq-plot")
+    assert "aspect-ratio: 900 / 360" in plot
+    assert "min-height" not in plot
+    # Only the handles stop touch scrolling; the rest of the plot scrolls.
+    assert "touch-action" not in plot
+    assert "touch-action: none" in _css_rule(page, ".eq-handle")
+    # The band number drawn over a handle must not swallow the touch.
+    assert 'text-anchor="middle" pointer-events="none"' in page
+
+
+def test_narrow_screens_wrap_eq_source_volume_and_diagnostics_rows() -> None:
+    page = web_ui.HTML
+    narrow = page.index("@media (max-width: 560px) {")
+    block = page[narrow : page.index("\n    }\n", narrow)]
+    assert ".eq-band { grid-template-columns: repeat(3, minmax(0, 1fr)); }" in block
+    assert ".eq-band .eq-type { grid-column: 2 / -1; }" in block
+    assert ".eq-band > .row { grid-column: 1 / -1; }" in block
+    # Source volumes: the name gets its own line and the Forget action keeps
+    # an auto-sized column, so it is never clipped off the card.
+    assert ".sv-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }" in block
+    assert ".sv-grid .sv-name { grid-column: 1 / -1;" in block
+    assert '<div class="sv-name">${esc(item.label)}</div>' in page
+    assert "data-sv-forget=" in page
+    # Diagnostics details drop beneath their titles and wrap long text.
+    assert ".diag-row { grid-template-columns: 18px minmax(0, 1fr); }" in block
+    assert ".diag-row > :nth-child(3) { grid-column: 2; overflow-wrap: anywhere; }" in block
+
+
+CORE_UNITS = {
+    "camilladsp.service",
+    "cdsp-source-switcher.service",
+    "cdsp-control-ui.service",
+}
+RECEIVER_UNITS = (
+    "shairport-sync.service",
+    "raspotify.service",
+    "squeezelite-main.service",
+)
+
+
+def _service_payload(states: dict[str, tuple[str, str]]) -> dict:
+    """service_status() with each unit's (LoadState, ActiveState); others not-found."""
+    output = "\n".join(
+        _stanza(
+            Id=unit,
+            Names=unit,
+            LoadState=states.get(unit, ("not-found", "inactive"))[0],
+            ActiveState=states.get(unit, ("not-found", "inactive"))[1],
+            SubState="dead",
+            Description=unit,
+        )
+        for unit in web_ui.SERVICE_CATALOG
+    )
+    with patch.object(web_ui, "run", return_value=output):
+        return web_ui.service_status()
+
+
+def test_only_the_engine_switcher_and_ui_are_required() -> None:
+    required = {u for u, meta in web_ui.SERVICE_CATALOG.items() if meta["required"]}
+    assert required == CORE_UNITS
+    # A minimal install: only the core runs, everything optional is missing.
+    payload = _service_payload({u: ("loaded", "active") for u in CORE_UNITS})
+    core = [s for s in payload.values() if s["required"]]
+    assert len(core) == 3 and all(s["active"] == "active" for s in core)
+    assert all(
+        s["load"] == "not-found" for s in payload.values() if not s["required"]
+    )
+    # A failed core unit is still reported against health.
+    states = {u: ("loaded", "active") for u in CORE_UNITS}
+    states["cdsp-source-switcher.service"] = ("loaded", "failed")
+    payload = _service_payload(states)
+    assert payload["cdsp-source-switcher.service"]["required"] is True
+    assert payload["cdsp-source-switcher.service"]["active"] == "failed"
+
+
+def test_receivers_are_read_only_status_and_log_entries() -> None:
+    states = {u: ("loaded", "active") for u in CORE_UNITS}
+    states["shairport-sync.service"] = ("loaded", "active")
+    payload = _service_payload(states)
+    for unit in RECEIVER_UNITS:
+        assert web_ui.SERVICE_CATALOG[unit]["required"] is False
+        assert payload[unit]["controls"] == []
+    assert payload["shairport-sync.service"]["active"] == "active"
+    assert payload["raspotify.service"]["load"] == "not-found"
+
+    for unit in RECEIVER_UNITS:
+        for action in ("start", "stop", "restart"):
+            with patch.object(web_ui, "run_checked") as run_checked:
+                try:
+                    web_ui.service_action(unit, action)
+                except ValueError as error:
+                    assert "not allowed" in str(error)
+                else:
+                    raise AssertionError(f"{action} {unit} was allowed")
+            run_checked.assert_not_called()
+
+        with patch.object(web_ui, "run", return_value="log line") as run:
+            handler = _get(f"/api/logs?unit={unit}")
+        assert handler.status == HTTPStatus.OK
+        assert handler.response_body() == {"logs": "log line"}
+        assert run.call_args.args[0][:3] == ["journalctl", "-u", unit]

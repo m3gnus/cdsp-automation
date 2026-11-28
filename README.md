@@ -408,6 +408,7 @@ to the internet. You can lock it down in the settings file:
 | `INSTALLATION_UI_HOST` | `0.0.0.0` | `0.0.0.0` = whole network. `127.0.0.1` = this Pi only. |
 | `INSTALLATION_UI_PORT` | `8088` | Port number |
 | `INSTALLATION_UI_TOKEN` | *(empty)* | Set a secret to require it for any change |
+| `INSTALLATION_UI_ALLOWED_HOSTS` | *(empty)* | Extra names you open the UI by, comma-separated (e.g. `preamp.lan,pi.tailnet.ts.net`) |
 
 Restart it after a change: `sudo systemctl restart cdsp-control-ui`. Option 11
 offers to switch to `127.0.0.1` before it installs anything.
@@ -425,6 +426,12 @@ ssh -N -L 8088:127.0.0.1:8088 <user>@<pi>
 `http://<pi>:8088/#token=<token>` and it remembers it; otherwise it asks the
 first time you change something. Viewing still works without it. (API clients
 send `Authorization: Bearer <token>`.)
+
+**Other names:** changes are accepted only when the address bar shows an IP
+address, `localhost`, the Pi's hostname or `<hostname>.local`. If you open it
+by a router or Tailscale name, list that exact name in
+`INSTALLATION_UI_ALLOWED_HOSTS` (no `http://`, port or wildcard), or every
+change fails with "cross-origin request refused".
 
 Always on, whatever you configure: changes from other websites are refused,
 and large or slow requests are cut off.
@@ -469,6 +476,7 @@ re-run the installer's update).
 | `AIRPLAY_INTERRUPTED_LMS_PLAYERS` | *(empty)* | AirPlay + Spotify sync |
 | `SPOTIFY_ALSA_DEVICE` | *(empty)* | Spotify sync |
 | `INSTALLATION_UI_HOST`, `_PORT`, `_TOKEN` | `0.0.0.0`, `8088`, *(empty)* | Web UI |
+| `INSTALLATION_UI_ALLOWED_HOSTS` | *(empty)* | Web UI |
 | `SITE_NAME` | `CamillaDSP` | Web UI |
 
 Timings and thresholds are constants at the top of each script; shared paths

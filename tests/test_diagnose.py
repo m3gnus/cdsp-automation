@@ -10,10 +10,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 import diagnose
 import settings
+import speaker_profiles
 from diagnose import FAIL, INFO, OK, WARN
+from profile_fixtures import partymeh_document
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -148,6 +151,56 @@ def test_configs_are_validated_with_camilladsp(tmp_path: Path) -> None:
     assert checks["streamer.yml"].status == OK
     assert checks["gadget.yml"].status == FAIL and "bad samplerate" in checks["gadget.yml"].detail
     assert all(call[:2] == [settings.CAMILLA_BINARY, "-c"] for call in calls)
+
+
+def test_inactive_operator_configs_are_validated_offline(tmp_path: Path) -> None:
+    """Every operator config the switcher could load is checked, not just the live one."""
+    profile_dir = tmp_path / "profiles"
+    profile_dir.mkdir()
+    document = partymeh_document()
+    document["max_volume_db"] = -20
+    (profile_dir / "partymeh.yml").write_text(yaml.safe_dump(document), encoding="utf-8")
+    selection = tmp_path / "selection.json"
+    selection.write_text(json.dumps({"version": 1, "revision": 3, "selected": "partymeh"}))
+    files = speaker_profiles.operator_configs_for_speaker("partymeh")
+    capped = "devices:\n  samplerate: 48000\n  volume_limit: -20\n"
+    (tmp_path / files["streamer"]).write_text(capped)  # valid
+    (tmp_path / files["gadget"]).write_text("devices: [unclosed\n")  # malformed
+    # toslink: missing
+    (tmp_path / files["analog"]).write_text("devices:\n  samplerate: 48000\n")  # uncapped
+    calls = []
+
+    def fake_run(command, timeout=10.0):
+        calls.append(command)
+        return completed()
+
+    with (
+        patch.object(settings, "SPEAKER_SELECTION_PATH", selection),
+        patch.object(settings, "SPEAKER_STATUS_PATH", tmp_path / "none.json"),
+        patch.object(settings, "SPEAKER_PROFILE_DIR", profile_dir),
+        patch.object(settings, "SOURCE_BASE_DIR", tmp_path / "bases"),
+        patch.object(diagnose, "run", side_effect=fake_run),
+    ):
+        checks = {c.name: c for c in diagnose.check_configs({}, {"CDSP_CONFIG_DIR": str(tmp_path)})}
+    assert checks["Operator config streamer"].status == OK
+    assert "-20.0 dB" in checks["Operator config streamer"].detail
+    assert checks["Operator config gadget"].status == FAIL
+    assert "cannot read" in checks["Operator config gadget"].detail
+    assert checks["Operator config toslink"].status == FAIL
+    assert "missing" in checks["Operator config toslink"].detail
+    assert checks["Operator config analog"].status == FAIL
+    assert "volume_limit" in checks["Operator config analog"].detail
+    # Only the file that passed the contract is handed to camilladsp -c.
+    assert calls == [[settings.CAMILLA_BINARY, "-c", str(tmp_path / files["streamer"])]]
+
+
+def test_an_operator_config_camilladsp_rejects_fails(tmp_path: Path) -> None:
+    profile = {"id": "partymeh", "max_volume_db": 0}
+    filename = speaker_profiles.operator_configs_for_speaker("partymeh")["streamer"]
+    (tmp_path / filename).write_text("devices:\n  volume_limit: 0\n")
+    with patch.object(diagnose, "run", return_value=completed("error: bad filter", 1)):
+        check = diagnose.check_operator_config(profile, "streamer", tmp_path)
+    assert check.status == FAIL and "bad filter" in check.detail
 
 
 def test_one_crashing_check_does_not_hide_the_rest() -> None:

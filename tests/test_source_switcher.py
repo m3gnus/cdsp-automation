@@ -1198,6 +1198,122 @@ def test_clock_ownership_follows_the_setting(tmp_path: Path) -> None:
         assert not switcher._owns_motu_clock()
 
 
+@pytest.mark.parametrize(
+    ("setting", "owns"),
+    [
+        (True, True),
+        (False, False),
+        (0, False),
+        (1, True),
+        ("true", True),
+        ("auto", True),
+        (" FALSE ", False),
+        ("Off", False),
+        ("no\n", False),
+        ("0", False),
+    ],
+)
+def test_clock_ownership_honours_boolean_and_string_settings(
+    setting: object, owns: bool
+) -> None:
+    motu = MotuClockRecorder("internal", [])
+    with patch.object(switcher, "_motu", motu), patch.object(
+        switcher, "SOURCE_MOTU_CLOCK", setting
+    ):
+        assert switcher._owns_motu_clock() is owns
+    # Without a connection nothing is owned, whatever the setting says.
+    with patch.object(switcher, "_motu", None), patch.object(
+        switcher, "SOURCE_MOTU_CLOCK", setting
+    ):
+        assert not switcher._owns_motu_clock()
+
+
+WS_TEXT, WS_BINARY, WS_CLOSE, WS_PING, WS_PONG = 0x1, 0x2, 0x8, 0x9, 0xA
+METER_FRAME = bytes.fromhex("17700000") + bytes(range(100))
+
+
+class ScriptedMotuSocket:
+    """A MOTU WebSocket replaying (opcode, data) frames, then timing out."""
+
+    def __init__(self, frames: list[tuple[int, object]]) -> None:
+        self.frames = list(frames)
+        self.closed = False
+
+    def connect(self, *_args: object, **_kwargs: object) -> None:
+        pass
+
+    def settimeout(self, _timeout: float) -> None:
+        pass
+
+    def recv_data(self, *_args: object, **_kwargs: object) -> tuple[int, object]:
+        if not self.frames:
+            raise TimeoutError("timed out")
+        return self.frames.pop(0)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@contextlib.contextmanager
+def scripted_motu(frames: list[tuple[int, object]]):
+    sock = ScriptedMotuSocket(frames)
+    module = SimpleNamespace(
+        WebSocket=lambda: sock, WebSocketTimeoutException=TimeoutError
+    )
+    with patch.object(switcher, "websocket", module), contextlib.redirect_stdout(
+        io.StringIO()
+    ):
+        yield switcher.MotuConnection("ws://motu:1280"), sock
+
+
+def test_motu_text_and_control_frames_are_not_taken_as_device_state() -> None:
+    frames = [
+        (WS_TEXT, METER_FRAME.decode("latin-1")),
+        (WS_PING, METER_FRAME),
+        (WS_PONG, b""),
+        (WS_BINARY, METER_FRAME),
+    ]
+    with scripted_motu(frames) as (motu, sock):
+        motu.ws = sock
+        motu._receive(switcher.time.monotonic() + 5)
+        assert motu.ws is sock
+        assert motu.last_pairs[0] == (0, 1)
+        assert not sock.frames
+
+    # Without the binary frame nothing at all is recorded.
+    with scripted_motu(frames[:3]) as (motu, sock):
+        motu.ws = sock
+        motu._receive(switcher.time.monotonic() + 5)
+        assert motu.ws is sock
+        assert motu.last_pairs == {}
+
+
+def test_a_motu_close_frame_while_polling_drops_the_cached_state() -> None:
+    with scripted_motu([(WS_CLOSE, b"\x03\xe8"), (WS_BINARY, METER_FRAME)]) as (
+        motu,
+        sock,
+    ):
+        motu.ws = sock
+        motu.clock, motu.trim, motu.group = "optical", 12, 0
+        motu.trim_confirmed = True
+        motu._receive(switcher.time.monotonic() + 5)
+        assert motu.ws is None and sock.closed
+        assert (motu.clock, motu.trim, motu.group) == (None, None, None)
+        assert motu.trim_confirmed is False
+        # Nothing after the CLOSE is read as the device's.
+        assert motu.last_pairs == {}
+
+
+def test_a_motu_close_frame_during_the_state_dump_fails_the_connect() -> None:
+    with scripted_motu([(WS_PING, b""), (WS_CLOSE, b""), (WS_BINARY, METER_FRAME)]) as (
+        motu,
+        sock,
+    ):
+        assert motu.connect(force=True) is False
+        assert motu.ws is None and sock.closed
+        assert motu.clock is None and motu.last_pairs == {}
+
+
 class FadingOutput:
     """Playback meter that stays loud for a few reads after mute is asked."""
 

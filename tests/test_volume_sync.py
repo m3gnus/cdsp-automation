@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+
+import pytest
 from unittest import mock
 from unittest.mock import patch
 
@@ -758,6 +760,165 @@ def test_idle_recovery_restarts_a_receiver_left_stopped(tmp_path: Path) -> None:
         (volume_sync.AIRPLAY_SERVICE, True),
         (volume_sync.SPOTIFY_SERVICE, True),
     ]
+
+
+class FakeSystemd:
+    """Answer the bridge's systemctl calls for a given set of units."""
+
+    def __init__(
+        self,
+        load_states: dict[str, str],
+        query_failures: frozenset[str] = frozenset(),
+        action_failures: frozenset[str] = frozenset(),
+    ) -> None:
+        self.load_states = load_states
+        self.query_failures = query_failures
+        self.action_failures = action_failures
+        self.actions: list[tuple[str, str]] = []
+
+    def __call__(self, command, **kwargs) -> subprocess.CompletedProcess[str]:
+        if command[:4] == [volume_sync.SYSTEMCTL_BIN, "show", "-p", "LoadState"]:
+            assert command[4] == "--value"
+            unit = command[5]
+            if unit in self.query_failures:
+                return subprocess.CompletedProcess(command, 1, "Failed to connect to bus")
+            return subprocess.CompletedProcess(
+                command, 0, self.load_states.get(unit, "not-found") + "\n"
+            )
+        assert command[:3] == [volume_sync.SUDO_BIN, "-n", volume_sync.SYSTEMCTL_BIN]
+        action, unit = command[3], command[4]
+        self.actions.append((action, unit))
+        if unit in self.action_failures or self.load_states.get(unit) == "masked":
+            return subprocess.CompletedProcess(command, 1, f"Unit {unit} failed.")
+        if self.load_states.get(unit, "not-found") == "not-found":
+            return subprocess.CompletedProcess(command, 5, f"Unit {unit} not loaded.")
+        return subprocess.CompletedProcess(command, 0, "")
+
+
+def _arbiter_session_with_one_receiver(
+    tmp_path: Path, installed: str, source: str
+) -> list[tuple[str, str]]:
+    systemd = FakeSystemd({installed: "loaded"})
+    active = tmp_path / "playback-active"
+    arbiter = volume_sync.PlaybackArbiter()
+    with (
+        patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", active),
+        patch.object(volume_sync, "_lms_request", return_value={}),
+        patch.object(volume_sync.time, "sleep"),
+        patch.object(volume_sync.subprocess, "run", side_effect=systemd),
+    ):
+        assert arbiter.start(source)
+        assert arbiter.owner == source
+        assert active.read_text().strip() == f"{source}-active"
+        assert arbiter.stop(source)
+    assert arbiter.owner is None
+    assert not active.exists()
+    return systemd.actions
+
+
+def test_airplay_session_runs_without_spotify_installed(tmp_path: Path) -> None:
+    actions = _arbiter_session_with_one_receiver(
+        tmp_path, volume_sync.AIRPLAY_SERVICE, "airplay"
+    )
+    assert actions == []
+
+
+def test_spotify_session_runs_without_airplay_installed(tmp_path: Path) -> None:
+    actions = _arbiter_session_with_one_receiver(
+        tmp_path, volume_sync.SPOTIFY_SERVICE, "spotify"
+    )
+    assert actions == []
+
+
+def test_recovery_with_only_airplay_installed(tmp_path: Path) -> None:
+    systemd = FakeSystemd({volume_sync.AIRPLAY_SERVICE: "loaded"})
+    with (
+        patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", tmp_path / "playback-active"),
+        patch.object(volume_sync, "shairport_playback_active", return_value=True),
+        patch.object(volume_sync.subprocess, "run", side_effect=systemd),
+    ):
+        assert volume_sync.PlaybackArbiter().recover() == "airplay"
+    with (
+        patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", tmp_path / "playback-active"),
+        patch.object(volume_sync, "shairport_playback_active", return_value=False),
+        patch.object(volume_sync, "service_is_active", return_value=True),
+        patch.object(volume_sync.subprocess, "run", side_effect=systemd),
+    ):
+        assert volume_sync.PlaybackArbiter().recover() is None
+    assert systemd.actions == [("start", volume_sync.AIRPLAY_SERVICE)]
+
+
+def test_recovery_with_only_spotify_installed(tmp_path: Path) -> None:
+    systemd = FakeSystemd({volume_sync.SPOTIFY_SERVICE: "loaded"})
+    active = tmp_path / "playback-active"
+    with (
+        patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", active),
+        patch.object(volume_sync, "shairport_playback_active", return_value=False),
+        patch.object(
+            volume_sync,
+            "service_is_active",
+            side_effect=lambda unit: unit == volume_sync.SPOTIFY_SERVICE,
+        ),
+        patch.object(volume_sync.subprocess, "run", side_effect=systemd),
+    ):
+        assert volume_sync.PlaybackArbiter().recover() == "spotify"
+    assert active.read_text().strip() == "spotify-active"
+    with (
+        patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", active),
+        patch.object(volume_sync, "shairport_playback_active", return_value=False),
+        patch.object(volume_sync, "service_is_active", return_value=False),
+        patch.object(volume_sync.subprocess, "run", side_effect=systemd),
+    ):
+        assert volume_sync.PlaybackArbiter().recover() is None
+    assert systemd.actions == [("start", volume_sync.SPOTIFY_SERVICE)]
+
+
+BOTH_RECEIVERS = {
+    volume_sync.AIRPLAY_SERVICE: "loaded",
+    volume_sync.SPOTIFY_SERVICE: "loaded",
+}
+
+
+@pytest.mark.parametrize(
+    "systemd",
+    [
+        FakeSystemd({**BOTH_RECEIVERS, volume_sync.SPOTIFY_SERVICE: "masked"}),
+        FakeSystemd(BOTH_RECEIVERS, query_failures=frozenset({volume_sync.SPOTIFY_SERVICE})),
+        FakeSystemd(BOTH_RECEIVERS, action_failures=frozenset({volume_sync.SPOTIFY_SERVICE})),
+    ],
+    ids=["masked", "query-failure", "action-failure"],
+)
+def test_real_receiver_failures_still_raise(tmp_path: Path, systemd) -> None:
+    active = tmp_path / "playback-active"
+    with (
+        patch.object(volume_sync.subprocess, "run", side_effect=systemd),
+        pytest.raises(RuntimeError, match=volume_sync.SPOTIFY_SERVICE),
+    ):
+        volume_sync.set_receiver_service(volume_sync.SPOTIFY_SERVICE, True)
+
+    arbiter = volume_sync.PlaybackArbiter()
+    arbiter.owner = "airplay"
+    active.write_text("airplay-active\n")
+    with (
+        patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", active),
+        patch.object(volume_sync.subprocess, "run", side_effect=systemd),
+        pytest.raises(RuntimeError, match=volume_sync.SPOTIFY_SERVICE),
+    ):
+        arbiter.stop("airplay")
+    assert arbiter.owner == "airplay"
+    assert active.read_text().strip() == "airplay-active"
+
+
+def test_load_state_query_is_absolute_and_unprivileged() -> None:
+    systemd = FakeSystemd({})
+    with patch.object(volume_sync.subprocess, "run", side_effect=systemd) as run:
+        volume_sync.set_receiver_service(volume_sync.SPOTIFY_SERVICE, False)
+    command = run.call_args.args[0]
+    assert command == [
+        "/usr/bin/systemctl", "show", "-p", "LoadState", "--value",
+        volume_sync.SPOTIFY_SERVICE,
+    ]
+    assert systemd.actions == []
 
 
 if __name__ == "__main__":
