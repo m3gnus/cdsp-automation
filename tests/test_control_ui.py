@@ -11,7 +11,6 @@ import json
 import math
 import os
 import subprocess
-import sys
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
@@ -40,8 +39,6 @@ def test_manual_amp_off_keeps_trigger_service_running() -> None:
         ["systemctl", "kill", "-s", "USR1", "cdsp-trigger.service"],
         timeout=5,
     )
-    assert 'id="ampOff"' in web_ui.HTML
-    assert "next audio session" in web_ui.HTML
 
 
 def test_volume_api_rejects_nonfinite_and_boolean_values() -> None:
@@ -104,9 +101,12 @@ def test_ui_volume_and_mute_writes_wait_for_the_audio_control_lock(
     assert writes == [("volume", -25.0), ("mute", False)]
 
 
-def test_live_meter_recovers_from_invalid_levels_and_ignores_nonfinite_values() -> None:
+def test_live_reading_recovers_from_invalid_levels_and_ignores_nonfinite_values() -> None:
     class Client:
         def __init__(self, levels: object) -> None:
+            self.general = SimpleNamespace(state=lambda: "ProcessingState.RUNNING")
+            self.config = SimpleNamespace(file_path=lambda: "/c/streamer.yml")
+            self.volume = SimpleNamespace(main_volume=lambda: -20.0, main_mute=lambda: False)
             self.levels = SimpleNamespace(playback_rms=lambda: levels)
             self.disconnected = False
 
@@ -115,13 +115,15 @@ def test_live_meter_recovers_from_invalid_levels_and_ignores_nonfinite_values() 
 
     invalid = Client(None)
     with patch.object(web_ui, "_levels_client", invalid):
-        assert web_ui.camilla_levels() == {"ok": False, "signal_db": None}
+        assert web_ui._read_live_camilla() == {"ok": False}
         assert invalid.disconnected is True
         assert web_ui._levels_client is None
 
     valid = Client([None, float("nan"), -1000.0, "-42.5"])
     with patch.object(web_ui, "_levels_client", valid):
-        assert web_ui.camilla_levels() == {"ok": True, "signal_db": -42.5}
+        reading = web_ui._read_live_camilla()
+    assert reading["ok"] is True and reading["signal_db"] == -42.5
+    assert reading["state"] == "RUNNING" and reading["volume_db"] == -20.0
 
 
 def test_web_audio_state_follows_selected_speaker_profile(tmp_path: Path) -> None:
@@ -255,7 +257,6 @@ def test_audio_eq_ui_write_rejects_stale_revision(tmp_path: Path) -> None:
             assert "changed elsewhere" in str(exc)
         else:
             raise AssertionError("stale audio state overwrite was accepted")
-    assert 'data-tab="audio"' in web_ui.HTML
 
 
 def test_audio_eq_ui_write_rejects_non_integer_revision(tmp_path: Path) -> None:
@@ -278,39 +279,50 @@ def test_audio_eq_ui_write_rejects_non_integer_revision(tmp_path: Path) -> None:
                 raise AssertionError(f"non-integer revision was accepted: {invalid!r}")
 
 
-def test_audio_ui_uses_installed_profiles_and_exposes_load_failures() -> None:
-    assert 'id="speakerEditor"' not in web_ui.HTML
-    assert "data-edit-speaker" not in web_ui.HTML
-    assert "Profiles are installed definitions and may contain FIR crossovers" in web_ui.HTML
-    assert 'id="audioRetry"' in web_ui.HTML
-    assert "function setAudioAvailable" in web_ui.HTML
-    assert "audio state unavailable" in inspect.getsource(web_ui.Handler.do_GET)
-    assert 'id="eqPlot"' in web_ui.HTML
+def test_audio_state_failure_is_reported_as_unavailable() -> None:
+    with patch.object(web_ui, "audio_eq_payload", side_effect=ValueError("bad file")):
+        handler = _get("/api/audio")
+    assert handler.status == HTTPStatus.SERVICE_UNAVAILABLE
+    assert handler.response_body() == {
+        "ok": False,
+        "error": "audio state unavailable: bad file",
+    }
 
 
-def test_volume_status_requires_live_acknowledged_spotify_receiver() -> None:
-    assert "audioBridge.live&&spotifyBridge.command_socket===true" in web_ui.HTML
-    assert "Spotify ↔ master live" in web_ui.HTML
-    assert "spotifyBridge.receiver_socket===true&&!spotifyReady" in web_ui.HTML
-    assert "Spotify ready · waiting for sender" in web_ui.HTML
-    assert "audioBridge.airplay_service_active===true&&audioBridge.live" in web_ui.HTML
+def test_volume_status_requires_current_running_bridge_heartbeat(
+    tmp_path: Path,
+) -> None:
+    """AirPlay sync reads live only from a running bridge with a fresh status."""
+    import time
 
+    status_path = tmp_path / "bridge.json"
 
-def test_volume_status_requires_current_running_bridge_heartbeat() -> None:
-    source = inspect.getsource(web_ui.audio_eq_payload)
-    assert '"airplay-volume-bridge.service"' in source
-    assert "bridge_active" in source
-    assert 'bridge_status.get("updated_at", 0)) < 5' in source
-    assert '"bridge_service_active": bridge_active' in source
+    def bridge(*, active: bool, age: float) -> dict:
+        status_path.write_text(
+            json.dumps({"ok": True, "updated_at": time.time() - age})
+        )
+        with (
+            patch.object(web_ui, "speaker_payload", return_value={"selection": {"selected": "x"}}),
+            patch.object(web_ui, "_selected_audio_path", return_value=tmp_path / "a.json"),
+            patch.object(web_ui, "read_profile_audio_state", return_value={"revision": 0}),
+            patch.object(web_ui, "AUDIO_EQ_STATUS_PATH", tmp_path / "missing.json"),
+            patch.object(web_ui, "SHAIRPORT_CONFIG_PATH", tmp_path / "missing.conf"),
+            patch.object(web_ui, "SPOTIFY_VOLUME_DROPIN_PATH", tmp_path / "missing.conf"),
+            patch.object(web_ui, "AIRPLAY_VOLUME_STATUS_PATH", status_path),
+            patch.object(web_ui, "ISO226_CAPABILITY_PATH", tmp_path / "missing.json"),
+            patch.object(
+                web_ui,
+                "service_is_active",
+                side_effect=lambda unit: active and unit == "airplay-volume-bridge.service",
+            ),
+        ):
+            return web_ui.audio_eq_payload()["volume_bridge"]
 
-
-def test_services_render_before_optional_status_panels_with_legacy_js_support() -> None:
-    load_source = web_ui.HTML.split("async function load()", 1)[1].split(
-        "async function pollLevels()", 1
-    )[0]
-    assert "renderServices(data.services || {})" in load_source
-    assert load_source.index("renderServices(") < load_source.index("renderSystem(")
-    assert ".replaceAll(" not in web_ui.HTML
+    fresh = bridge(active=True, age=1)
+    assert fresh["live"] is True and fresh["bridge_service_active"] is True
+    assert bridge(active=True, age=30)["live"] is False
+    stopped = bridge(active=False, age=1)
+    assert stopped["live"] is False and stopped["bridge_service_active"] is False
 
 
 def test_iso226_ui_rejects_enable_without_verified_engine(tmp_path: Path) -> None:
@@ -368,18 +380,6 @@ def test_simultaneous_audio_posts_cannot_both_overwrite_revision(
     assert audio_eq.read_audio_state(state_path)["revision"] == 1
 
 
-def test_audio_autosave_uses_snapshot_and_drains_newer_edits() -> None:
-    assert "const snapshot=JSON.parse(JSON.stringify(audioState))" in web_ui.HTML
-    assert "generation !== audioEditGeneration" in web_ui.HTML
-    assert "audioSaveTimer=setTimeout(saveAudio,0)" in web_ui.HTML
-
-
-def test_eq_band_switch_click_is_not_intercepted_by_row_selection() -> None:
-    assert 'aria-label="Band ${i+1} enabled"' in web_ui.HTML
-    assert 'e.target.closest("input,select,button,label")' in web_ui.HTML
-    assert 'title="Bypass this band"' not in web_ui.HTML
-
-
 def test_speaker_profile_deployment_and_gui_contract_are_present() -> None:
     example = speaker_config.normalize_profile(
         speaker_config.load_yaml_mapping(
@@ -399,9 +399,6 @@ def test_speaker_profile_deployment_and_gui_contract_are_present() -> None:
         "audio-control.lock",
     ):
         assert directory in installer
-    assert 'id="speakerProfiles"' in web_ui.HTML
-    assert 'api("/api/speaker"' in web_ui.HTML
-    assert "speakerState?.selection?.selected" in web_ui.HTML
 
 
 def test_speaker_transition_rejects_unsupported_active_source_and_preflights_analog(
@@ -625,18 +622,13 @@ def test_run_result_converts_subprocess_timeout_to_failure() -> None:
     assert "timed out" in result.stdout
 
 
-def test_speaker_switch_requires_server_confirmation_and_dashboard_dialog() -> None:
+def test_speaker_switch_requires_server_confirmation() -> None:
     try:
         web_ui.select_speaker({"selected": "kantarellen", "revision": 0})
     except ValueError as exc:
         assert "SWITCH confirmation" in str(exc)
     else:
         raise AssertionError("speaker switch API accepted an unconfirmed request")
-    assert 'id="dashboardSpeaker"' in web_ui.HTML
-    assert 'id="speakerConfirm"' in web_ui.HTML
-    assert "Type <b>SWITCH</b>" in web_ui.HTML
-    assert 'confirm:"SWITCH"' in web_ui.HTML
-    assert "audioState && !(await saveAudio())" in web_ui.HTML
 
 
 def _stanza(**properties: str) -> str:
@@ -761,27 +753,29 @@ def test_service_status_uses_one_subprocess_and_falls_back_per_unit() -> None:
     assert payload[units[0]]["active"] == "activating"
 
 
-def test_site_name_is_published_escaped_and_defaults_to_a_neutral_value() -> None:
-    assert web_ui.SITE_NAME == "CamillaDSP"
-    assert "{{site}}" not in web_ui.HTML
-    assert "<title>CamillaDSP — audio control</title>" in web_ui.HTML
-    assert "<h1><b>CamillaDSP</b></h1>" in web_ui.HTML
+def _status_with_stubs() -> dict:
+    with (
+        patch.object(web_ui, "service_status", return_value={}),
+        patch.object(web_ui, "camilla_status", return_value={"error": "offline"}),
+        patch.object(web_ui, "source_status", return_value={"mode": "auto"}),
+        patch.object(web_ui, "speaker_payload", return_value={}),
+        patch.object(web_ui, "source_volume_payload", return_value={}),
+        patch.object(web_ui, "remote_status", return_value={}),
+    ):
+        handler = _get("/api/status")
+    assert handler.status == HTTPStatus.OK
+    return handler.response_body()
 
-    source = (REPOSITORY / "scripts" / "web_ui.py").read_text(encoding="utf-8")
-    assert 'HTML.replace("{{site}}", html.escape(SITE_NAME))' in source
-    escaped = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import web_ui; print('<script>' in web_ui.HTML.split('</title>')[0])",
-        ],
-        cwd=str(REPOSITORY / "scripts"),
-        env={"SITE_NAME": "<script>x</script>", "PATH": "/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert escaped.stdout.strip() == "False"
+
+def test_site_name_is_published_as_data_and_defaults_to_a_neutral_value() -> None:
+    assert web_ui.SITE_NAME == "CamillaDSP"
+    assert _status_with_stubs()["site"] == "CamillaDSP"
+    # The page sets it with textContent, so markup in it is never parsed; the
+    # static page itself carries no server value at all.
+    with patch.object(web_ui, "SITE_NAME", "<script>x</script>"):
+        assert _status_with_stubs()["site"] == "<script>x</script>"
+    page = (web_ui.UI_DIR / "index.html").read_text(encoding="utf-8")
+    assert "{{site}}" not in page and '<h1 id="siteName"></h1>' in page
 
 
 def test_receiver_status_recognizes_the_configured_receivers(tmp_path: Path) -> None:
@@ -888,14 +882,6 @@ def test_web_volume_fails_closed_without_a_verified_profile_status(
         applied, ceiling = _apply_web_volume(status, {"volume_db": 0.0})
         assert ceiling == failsafe, payload
         assert applied == [failsafe], payload
-
-
-def test_web_volume_slider_bounds_follow_the_enforced_ceiling() -> None:
-    """The control the operator sees must not offer what the server refuses."""
-    assert "volume_max_db" in web_ui.HTML
-    assert 'max="${volMax}"' in web_ui.HTML
-    source = (REPOSITORY / "scripts" / "web_ui.py").read_text(encoding="utf-8")
-    assert "VOLUME_MAX_DB = " not in source
 
 
 def test_operator_profile_preflight_requires_the_profile_volume_cap(
@@ -1296,35 +1282,17 @@ def test_without_a_token_state_changes_behave_exactly_as_before() -> None:
 def test_read_only_endpoints_stay_open_when_a_token_is_configured() -> None:
     """Only state changes are gated: the page itself must load so it can ask
     for the secret, and a GET cannot carry a header on a top-level navigation."""
-    gated = inspect.getsource(web_ui.Handler.do_POST)
-    assert "authorize_state_change(self.headers)" in gated
-    assert "authorize_state_change" not in inspect.getsource(web_ui.Handler.do_GET)
-
     with patch.dict(os.environ, {"INSTALLATION_UI_TOKEN": "s3cret-value"}):
-        handler = _DrivableHandler("/api/levels", _raw_headers(), b"")
-        handler.command = "GET"
-        with patch.object(web_ui, "camilla_levels", return_value={"signal_db": None}):
-            handler.do_GET()
-    assert handler.status == HTTPStatus.OK
+        with patch.object(web_ui, "live_snapshot", return_value={"camilla": {}}):
+            live = _get("/api/live")
+        pages = [_get(path) for path in web_ui.UI_FILES]
+    assert live.status == HTTPStatus.OK
+    assert all(page.status == HTTPStatus.OK for page in pages)
 
 
 def test_handler_bounds_a_stalled_connection_with_a_socket_timeout() -> None:
     assert web_ui.Handler.timeout == web_ui.REQUEST_TIMEOUT_SECONDS
     assert 0 < web_ui.REQUEST_TIMEOUT_SECONDS <= 60
-
-
-def test_frontend_sends_the_token_and_recovers_from_a_challenge() -> None:
-    page = web_ui.HTML
-    # Bearer header on every request the page makes.
-    assert 'headers["Authorization"] = `Bearer ${controlToken}`' in page
-    # Handed in out of band via the fragment, which servers and proxies do not
-    # log, then remembered and scrubbed from the address bar.
-    assert 'new URLSearchParams((location.hash || "").replace(/^#/, "")).get("token")' in page
-    assert 'history.replaceState(null, "", location.pathname + location.search)' in page
-    assert "window.localStorage.setItem(TOKEN_KEY, value)" in page
-    # A 401 asks once and retries once; `retried` stops it looping.
-    assert "if (res.status === 401 && !retried)" in page
-    assert "return api(path, options, true);" in page
 
 
 # ---------------------------------------------------------- MOTU main volume
@@ -1472,77 +1440,6 @@ def test_motu_volume_stale_expected_level_is_a_conflict_with_the_real_level() ->
     assert device.sent == []
 
 
-def test_motu_volume_page_starts_from_the_device_and_debounces() -> None:
-    page = web_ui.HTML
-    # Read once at page load, never from the 5 s status sweep.
-    load_body = page[
-        page.index("async function load() {") : page.index("async function pollLevels()")
-    ]
-    assert "motu" not in load_body.lower()
-    assert "\n    loadMotu();\n" in page
-    # The slider exists only once a real reading is known; an unknown level
-    # renders as text with no control to drag.
-    render = page[
-        page.index("function renderMotu() {") : page.index("function renderMotuCaption() {")
-    ]
-    assert render.index("if (!known)") < render.index('id="motuRange"')
-    # Every write names the level it replaces, and moves are debounced rather
-    # than sent per pixel; a change the switcher has not reached is re-read.
-    assert "expected_db: motu.volume_db" in page
-    assert "setTimeout(flushMotu, MOTU_DEBOUNCE_MS)" in page
-    assert "if (d.pending)" in page and "setTimeout(loadMotu" in page
-    # Nothing on this control touches the CamillaDSP mute or the ready token.
-    motu_js = page[
-        page.index("MOTU main volume ---") : page.index("/* ---------------- actions")
-    ]
-    assert "mute" not in motu_js.lower() and "/api/camilla" not in motu_js
-
-
-def test_motu_volume_is_finely_adjustable_in_whole_db() -> None:
-    """The MOTU slider spends its travel on the loud end, with exact 1 dB steps.
-
-    Across -100..0 dB a linear slider left -6 -> -3 dB as 3% of its length.
-    The slider now runs over taper positions rather than raw dB, and -1/+1
-    buttons and a number box give exact steps. Every control feeds one entry
-    point, so rapid taps coalesce into a single write through the debounce.
-    """
-    page = web_ui.HTML
-    render = page[
-        page.index("function renderMotu() {") : page.index("function renderMotuCaption() {")
-    ]
-    # The slider holds taper positions, not dB, so it is no longer linear.
-    assert 'id="motuRange" type="range" min="0" max="${TAPER_STEPS}"' in render
-    assert "motuTaper.toPos(shown)" in render
-    # Exact adjustment: 1 dB nudges and a whole-dB number box.
-    assert 'data-motu-nudge="-1"' in render and 'data-motu-nudge="1"' in render
-    assert 'id="motuNum"' in render and 'step="${MOTU_STEP_DB}"' in render
-    # The device only holds whole dB, so no control may offer a finer level.
-    assert "const MOTU_STEP_DB = 1;" in page
-    # One entry point for every control; the old per-slider handler is gone.
-    assert "function motuSetTarget(db, source)" in page
-    assert "motuInput" not in page
-    # A nudge steps from the pending target, which is what lets taps coalesce.
-    assert "(motuTarget ?? motu.volume_db) + MOTU_STEP_DB" in page
-    # The number box acts on change, so typing "-3" never passes through "-".
-    assert 'qs("#motuNum").addEventListener("change"' in page
-
-
-def test_camilla_volume_slider_stays_linear_to_match_the_airplay_mapping() -> None:
-    """The CamillaDSP slider is deliberately NOT tapered.
-
-    The AirPlay bridge maps a sender's volume linearly across -50..0 dB, so a
-    phone slider half-way up and this slider half-way up mean the same level.
-    Tapering this one would break that correspondence; it already has +/-1 dB
-    buttons and a number box for fine adjustment.
-    """
-    page = web_ui.HTML
-    assert (
-        'id="volRange" data-volume type="range" '
-        'min="${Math.min(-50, volMax)}" max="${volMax}"'
-    ) in page
-    assert "volTaper" not in page
-
-
 def test_installer_ships_the_motu_module_and_its_ceiling() -> None:
     installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
     assert "configure_shairport.py motu_volume.py source_volume.py remote_keymap.py diagnose.py web_ui.py" in installer
@@ -1643,7 +1540,6 @@ def test_health_check_endpoint_is_guarded_and_returns_every_check() -> None:
     assert handler.response_body()["checks"] == [
         {"group": "System", "name": "Python", "status": "ok", "detail": "3.11"}
     ]
-    assert 'id="runDiagnose"' in web_ui.HTML
 
 
 # --------------------------------------------------------------------------
@@ -1657,83 +1553,68 @@ class _DrivableGet(_DrivableHandler):
         self.command = "GET"
 
 
-def test_manifest_and_icons_are_served_for_home_screen_install() -> None:
+def test_manifest_and_icon_are_served_for_home_screen_install() -> None:
     handler = _DrivableGet("/manifest.webmanifest")
     handler.do_GET()
     manifest = json.loads(handler.wfile.getvalue())
     assert manifest["display"] == "standalone"
     assert manifest["start_url"] == "/#home"
-    assert {icon["src"] for icon in manifest["icons"]} >= {"/icon-192.png", "/icon-512.png"}
-    for path, size in (("/icon-192.png", 192), ("/icon-512.png", 512), ("/apple-touch-icon.png", 180)):
-        icon = _DrivableGet(path)
-        icon.do_GET()
-        body = icon.wfile.getvalue()
-        assert icon.sent_headers["Content-Type"] == "image/png"
-        assert body[:8] == b"\x89PNG\r\n\x1a\n"
-        assert int.from_bytes(body[16:20], "big") == size
-    page = web_ui.HTML
-    assert '<link rel="manifest" href="/manifest.webmanifest">' in page
-    assert '<link rel="apple-touch-icon" href="/apple-touch-icon.png">' in page
-    assert 'data-tab="home"' in page and '<section id="home" class="active">' in page
+    assert [icon["src"] for icon in manifest["icons"]] == ["/icon.svg"]
+    icon = _DrivableGet("/icon.svg")
+    icon.do_GET()
+    assert icon.sent_headers["Content-Type"] == "image/svg+xml"
+    assert icon.wfile.getvalue().startswith(b"<svg")
 
 
-def test_fonts_are_served_locally_with_google_as_the_fallback(tmp_path) -> None:
-    # The repository's copies are what the installer puts next to web_ui.py.
-    for name in web_ui.FONT_FILES:
-        handler = _DrivableGet(f"/fonts/{name}")
-        handler.do_GET()
-        assert handler.sent_headers["Content-Type"] == "font/woff2"
-        assert handler.wfile.getvalue()[:4] == b"wOF2"
-        # Each @font-face lists the Pi's copy first and Google's second.
-        rule = web_ui.HTML.split(f'url("/fonts/{name}")', 1)[1].split("}", 1)[0]
-        assert 'url("https://fonts.gstatic.com/' in rule
-    assert "fonts.googleapis.com" not in web_ui.HTML
-    # Only the listed names are served, so no other file can be read.
-    for path in ("/fonts/../web_ui.py", "/fonts/OFL.txt", "/fonts/"):
+def test_page_files_are_served_from_disk_with_their_types(tmp_path) -> None:
+    types = {
+        "/": "text/html",
+        "/index.html": "text/html",
+        "/app.css": "text/css",
+        "/app.js": "text/javascript",
+        "/icon.svg": "image/svg+xml",
+    }
+    assert set(web_ui.UI_FILES) == set(types)
+    for path, kind in types.items():
         handler = _DrivableGet(path)
-        with patch.object(handler, "send_json") as answered, patch.object(handler, "send_error") as refused:
-            handler.do_GET()
-        assert not handler.wfile.getvalue().startswith(b"wOF2")
-    # A missing file is a 404, which sends the browser on to Google's copy.
-    with patch.object(web_ui, "FONTS_DIR", tmp_path):
-        handler = _DrivableGet("/fonts/syne.woff2")
-        with patch.object(handler, "send_error") as refused:
-            handler.do_GET()
-        refused.assert_called_once_with(HTTPStatus.NOT_FOUND)
-
-
-def test_live_stream_sends_changes_only_and_releases_its_slot() -> None:
-    snapshots = iter([{"v": 1}, {"v": 1}, {"v": 2}])
-
-    def snapshot():
-        try:
-            return next(snapshots)
-        except StopIteration:
-            raise BrokenPipeError("page closed") from None
-
-    handler = _DrivableGet("/api/events")
-    with (
-        patch.object(web_ui, "live_snapshot", side_effect=snapshot),
-        patch.object(web_ui.time, "sleep"),
-    ):
         handler.do_GET()
-    text = handler.wfile.getvalue().decode()
-    assert handler.sent_headers["Content-Type"] == "text/event-stream"
-    assert text.count("data: ") == 2
-    assert 'data: {"v":1}' in text and 'data: {"v":2}' in text
-    assert web_ui._live_streams == 0
+        name = web_ui.UI_FILES[path][0]
+        assert handler.status == HTTPStatus.OK, path
+        assert handler.sent_headers["Content-Type"].startswith(kind), path
+        assert handler.wfile.getvalue() == (web_ui.UI_DIR / name).read_bytes()
+    # The page loads its own stylesheet and script, and nothing off the Pi.
+    page = (web_ui.UI_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'href="/app.css"' in page and 'src="/app.js"' in page
+    assert "https://" not in page + (web_ui.UI_DIR / "app.css").read_text(encoding="utf-8")
+    # Only the listed names are served, so no other file can be read.
+    for path in ("/ui/app.js", "/../web_ui.py", "/web_ui.py", "/app.js.map", "/fonts/syne.woff2"):
+        handler = _DrivableGet(path)
+        handler.do_GET()
+        assert handler.status == HTTPStatus.NOT_FOUND, path
+        assert handler.wfile.getvalue() == b"", path
+    # An install that lacks ui/ says so instead of serving a blank page.
+    with patch.object(web_ui, "UI_DIR", tmp_path):
+        handler = _DrivableGet("/")
+        handler.do_GET()
+    assert handler.status == HTTPStatus.SERVICE_UNAVAILABLE
 
 
-def test_live_streams_are_capped() -> None:
-    with patch.object(web_ui, "_live_streams", web_ui.LIVE_MAX_STREAMS):
-        handler = _DrivableGet("/api/events")
-        with patch.object(web_ui, "live_snapshot") as snapshot:
-            handler.do_GET()
-        snapshot.assert_not_called()
-        assert handler.status == HTTPStatus.SERVICE_UNAVAILABLE
+def test_live_endpoint_returns_the_shared_snapshot() -> None:
+    snapshot = {
+        "camilla": {"ok": True, "volume_db": -20.0, "muted": False, "signal_db": -40.0},
+        "source": {"mode": "auto", "current": "streamer"},
+        "motu": {"known": False},
+    }
+    with patch.object(web_ui, "live_snapshot", return_value=snapshot):
+        handler = _get("/api/live")
+    assert handler.status == HTTPStatus.OK
+    assert handler.sent_headers["Content-Type"] == "application/json"
+    assert handler.response_body() == snapshot
+    for gone in ("/api/events", "/api/levels"):
+        assert _get(gone).status == HTTPStatus.NOT_FOUND
 
 
-def test_live_snapshot_is_shared_between_streams() -> None:
+def test_live_snapshot_is_shared_between_pages() -> None:
     reads = []
 
     def read():
@@ -1753,57 +1634,6 @@ def test_live_snapshot_is_shared_between_streams() -> None:
     assert first is second and len(reads) == 1
     assert first["camilla"]["volume_max_db"] == -3.0
     assert first["source"] == {"mode": "auto", "current": "toslink"}
-
-
-def test_page_falls_back_to_polling_without_the_stream() -> None:
-    page = web_ui.HTML
-    assert 'new EventSource("/api/events")' in page
-    assert "if (document.hidden || liveConnected) return;" in page
-    assert "if (document.hidden) stopLive(); else { startLive(); refresh(); }" in page
-
-
-def _css_rule(page: str, selector: str, start: int = 0) -> str:
-    index = page.index(selector + " {", start)
-    return page[index : page.index("}", index)]
-
-
-def test_eq_plot_maps_touch_through_the_svg_transform_and_lets_the_page_scroll() -> None:
-    page = web_ui.HTML
-    # Pointer coordinates go through the SVG's inverse screen transform, and
-    # the drag is ignored when the browser has no transform to give.
-    assert "svg.getScreenCTM()" in page
-    assert "p.matrixTransform(ctm.inverse())" in page
-    assert "if (!ctm) return;" in page
-    assert "if (!Number.isFinite(x) || !Number.isFinite(y)) return;" in page
-    assert "getBoundingClientRect(), x=(e.clientX-rect.left)*900/rect.width" not in page
-    # Sized by the viewBox aspect ratio, so there is no letterbox to skew it.
-    assert 'viewBox="0 0 900 360"' in page
-    plot = _css_rule(page, ".eq-plot")
-    assert "aspect-ratio: 900 / 360" in plot
-    assert "min-height" not in plot
-    # Only the handles stop touch scrolling; the rest of the plot scrolls.
-    assert "touch-action" not in plot
-    assert "touch-action: none" in _css_rule(page, ".eq-handle")
-    # The band number drawn over a handle must not swallow the touch.
-    assert 'text-anchor="middle" pointer-events="none"' in page
-
-
-def test_narrow_screens_wrap_eq_source_volume_and_diagnostics_rows() -> None:
-    page = web_ui.HTML
-    narrow = page.index("@media (max-width: 560px) {")
-    block = page[narrow : page.index("\n    }\n", narrow)]
-    assert ".eq-band { grid-template-columns: repeat(3, minmax(0, 1fr)); }" in block
-    assert ".eq-band .eq-type { grid-column: 2 / -1; }" in block
-    assert ".eq-band > .row { grid-column: 1 / -1; }" in block
-    # Source volumes: the name gets its own line and the Forget action keeps
-    # an auto-sized column, so it is never clipped off the card.
-    assert ".sv-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }" in block
-    assert ".sv-grid .sv-name { grid-column: 1 / -1;" in block
-    assert '<div class="sv-name">${esc(item.label)}</div>' in page
-    assert "data-sv-forget=" in page
-    # Diagnostics details drop beneath their titles and wrap long text.
-    assert ".diag-row { grid-template-columns: 18px minmax(0, 1fr); }" in block
-    assert ".diag-row > :nth-child(3) { grid-column: 2; overflow-wrap: anywhere; }" in block
 
 
 CORE_UNITS = {

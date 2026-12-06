@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Audio control</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#f3e7d8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#170807" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1 id="siteName"></h1>
+      <div class="health" id="health"></div>
+    </header>
+
+    <nav id="nav">
+      <button class="active" data-tab="home">Remote</button>
+      <button data-tab="audio">Sound</button>
+      <button data-tab="services">System</button>
+      <button data-tab="logs">Logs</button>
+    </nav>
+
+    <main>
+      <section id="home" class="active">
+        <div class="grid g-controls">
+          <div class="card">
+            <div class="cap">Now playing <span class="spacer"></span><span id="signalText">no input</span></div>
+            <div class="now" id="nowSource">—</div>
+            <div class="meter" aria-hidden="true"><i id="signalBar"></i></div>
+            <div class="cap" style="margin-top:18px">CamillaDSP volume</div>
+            <div class="row" style="align-items:baseline"><span class="big-db" id="volReadout">—</span><span class="sub2" id="volSub" style="margin:0">dB</span></div>
+            <input id="volRange" type="range" min="-50" max="0" step="0.5" value="-40" aria-label="Volume" disabled>
+            <div class="vol-buttons">
+              <button class="btn step" data-vol-step="-1" aria-label="Volume down 1 dB">−</button>
+              <button class="btn primary" id="muteBtn">Mute</button>
+              <button class="btn step" data-vol-step="1" aria-label="Volume up 1 dB">+</button>
+            </div>
+            <label class="sub2 row" style="margin-top:12px">Set exactly (dB) <input id="volNum" class="num" type="number" step="0.5" aria-label="Volume in dB"></label>
+          </div>
+          <div class="card">
+            <div class="cap">Source <span class="spacer"></span><span id="sourceMode" class="badge">—</span></div>
+            <div class="sources" id="sourcePanel"></div>
+            <div class="sub2" id="sourceCaption"></div>
+          </div>
+          <div class="card">
+            <div class="cap">MOTU main output <span class="spacer"></span><span id="motuBadge" class="badge">—</span></div>
+            <div id="motuPanel"></div>
+            <div class="sub2" id="motuCaption"></div>
+          </div>
+          <div class="card wide">
+            <div class="cap">Per-source volume <span class="spacer"></span><span id="svBadge" class="badge">—</span></div>
+            <div id="sourceVolumePanel"></div>
+            <div class="sub2" id="sourceVolumeCaption"></div>
+          </div>
+          <div class="card">
+            <div class="cap">Speaker profile</div>
+            <div class="val sm" id="speakerSummary">—</div>
+            <div class="sub2">Changed from the Sound tab, as a confirmed maintenance action.</div>
+          </div>
+          <div class="card">
+            <div class="cap">Amplifier power</div>
+            <button class="btn danger" id="ampOff">Turn amps off now</button>
+            <div class="sub2">Turns off the trigger immediately. Automatic triggering stays enabled and will turn the amps on again with the next audio session.</div>
+          </div>
+        </div>
+        <div class="sub2 home-hint" style="margin-top:28px">Tip: add this page to your home screen (Share → Add to Home Screen on iPhone, ⋮ → Add to Home screen on Android) to use it like an app.</div>
+      </section>
+
+      <section id="audio">
+        <div class="shead"><span class="ix">00</span><h2>Speaker profile</h2></div>
+        <div class="card audio-notice" id="audioNotice"><div style="flex:1"><div class="val sm bad">Audio controls unavailable</div><div class="sub2" id="audioNoticeText"></div></div><button class="btn" id="audioRetry">Retry</button></div>
+        <div class="card" id="speakerProfiles" style="margin-bottom:12px"></div>
+        <div class="shead"><span class="ix">01</span><h2>Parametric EQ</h2></div>
+        <div class="audio-layout">
+          <div class="card">
+            <div class="cap">User EQ bands</div>
+            <div id="eqBands" class="eq-band-list"></div>
+            <div class="actionbar">
+              <button class="btn" id="eqAdd" disabled>+ Add band</button>
+              <button class="btn ghost" id="eqFlat" disabled>Reset gains</button>
+              <span class="spacer"></span>
+              <span class="pending audio-state" id="eqApplyState">—</span>
+              <button class="btn primary" id="eqSave" disabled>Save now</button>
+            </div>
+          </div>
+          <div class="audio-kv">
+            <div class="card" id="eqGlobal"></div>
+            <div class="card" id="volumeArchitecture"></div>
+            <div class="card" id="loudnessPlan"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="services">
+        <div class="shead"><span class="ix">01</span><h2>Status</h2></div>
+        <div class="grid g-auto" id="systemGrid" style="margin-bottom:12px"></div>
+        <div class="shead"><span class="ix">02</span><h2>Health check</h2></div>
+        <div class="card" style="margin-bottom:12px">
+          <div class="row"><button class="btn primary" id="runDiagnose">Run health check</button><span class="sub2" id="diagnoseSummary">Checks services, configs, the audio lock, the MOTU link, the remote and power. Takes a few seconds.</span></div>
+          <div id="diagnoseReport"></div>
+        </div>
+        <div class="shead"><span class="ix">03</span><h2>Systemd services</h2></div>
+        <div id="servicesTable"></div>
+      </section>
+
+      <section id="logs">
+        <div class="shead"><span class="ix">01</span><h2>Journal</h2></div>
+        <div class="row" style="margin-bottom:12px">
+          <select id="logUnit" style="max-width:280px"></select>
+          <button class="btn" id="refreshLogs">Refresh</button>
+        </div>
+        <pre id="logBox">—</pre>
+      </section>
+    </main>
+    <dialog id="speakerConfirm" class="confirm-dialog">
+      <form method="dialog" class="confirm-body">
+        <div class="cap">Confirm speaker profile change</div>
+        <div class="val sm" id="speakerConfirmRoute" style="margin-top:9px"></div>
+        <div class="confirm-warning">This mutes CamillaDSP and replaces the complete DSP profile, routing, EQ and output protection as one transaction. Confirm the passive speakers are physically connected for the target profile.</div>
+        <label class="sub2">Type <b>SWITCH</b> to enable the change<input id="speakerConfirmText" type="text" autocomplete="off" style="margin-top:6px"></label>
+        <div class="row" style="margin-top:16px"><button class="btn ghost" id="speakerConfirmCancel" type="button">Cancel</button><span class="spacer"></span><button class="btn danger" id="speakerConfirmApply" type="button" disabled>Mute and switch profile</button></div>
+      </form>
+    </dialog>
+  </div>
+  <div id="toast"></div>
+</body>
+</html>
