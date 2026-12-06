@@ -15,58 +15,46 @@ Spotify.
 | [**Remote Control**](#remote-control) | Volume, mute, bass, treble and more from a Bluetooth or USB remote. Buttons can be remapped. | Any remote that shows up as a keyboard |
 | [**AirPlay + Spotify Volume Sync**](#airplay--spotify-volume-sync) | The volume slider on your phone moves the CamillaDSP volume, and changes made elsewhere move the phone slider. | `shairport-sync` and/or `raspotify` |
 | [**ISO 226 Loudness**](#iso-226-loudness) | Adds bass and treble at low volume so music sounds balanced at every level. | Optional patched CamillaDSP build |
-| [**Web Control UI**](#web-control-ui) | A dashboard and phone remote in your browser: volume, sources, EQ, speakers, services and logs. | Optional; runs as root |
+| [**Web Control UI**](#web-control-ui) | A dashboard and phone remote in your browser: volume, sources, EQ, speakers, services and logs. | Optional |
 | [**Health Check**](#health-check) | One command that checks everything and tells you what's wrong. | Nothing |
 
 ## Quick start
 
-On the Raspberry Pi, run:
+On the Raspberry Pi, as your normal user (it uses `sudo` when it needs to):
 
 ```bash
-wget https://raw.githubusercontent.com/m3gnus/cdsp-automation/main/install.sh -O install.sh
-chmod +x install.sh
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/m3gnus/cdsp-automation/main/install.sh | bash -s -- install
 ```
 
-Then pick from the menu:
+That installs everything without asking questions. Leave parts out with
+`--no-trigger`, `--no-remote`, `--no-volume-sync`, `--no-engine` or `--no-ui`;
+`--remote-name "NAME"` sets the remote's device name and `--ui-host 127.0.0.1`
+keeps the web UI off the network. The Source Switcher is always installed:
+it is the only program that applies tone, EQ and speaker changes, and it tells
+the remote, the volume sync and the web UI how loud they may go.
 
-1. **Install All Utilities** — everything except the web UI (recommended the first time)
-2. **Update Utilities** — get the latest scripts; your settings are kept
-3. **Install Trigger Control**
-4. **Install Source Switcher**
-5. **Install Remote Control**
-6. **Pair Bluetooth Remote**
-7. **Show Service Status**
-8. **Install AirPlay + Spotify Volume Sync**
-9. **Install ISO 226 Loudness Engine** — also reinstalls it
-10. **Uninstall All Utilities** — asks first; your configs and settings are kept
-11. **Install Web Control UI** — optional; asks first
-12. **Run Health Check**
+Later, use the copy the installer keeps:
 
-You don't need to run the installer as root; it uses `sudo` when it needs to.
-Options 5, 8 and 11 also install the Source Switcher if it is missing,
-because they don't work without it.
+```bash
+~/camilladsp/install.sh update        # latest scripts; your settings are kept
+~/camilladsp/install.sh status        # service status
+~/camilladsp/install.sh diagnose      # health check
+~/camilladsp/install.sh pair-remote   # pair a Bluetooth remote
+~/camilladsp/install.sh uninstall     # asks first (--yes skips); configs and settings are kept
+```
+
+Run with no command, it only prints this list.
 
 **After installing**, create your CamillaDSP configs (see
-[Source Switcher](#source-switcher)) and put your own values in
+[Source Switcher](#source-switcher)) and check the few hardware settings in
 `~/camilladsp/cdsp-automation.env` (see [Settings](#settings)).
 
 ## Before you start
 
-- A Raspberry Pi running Raspberry Pi OS, with Python 3.10 or newer
+- A Raspberry Pi running 64-bit Raspberry Pi OS (bookworm or trixie)
 - CamillaDSP installed and running
 - Hardware for the parts you want: a relay for the trigger, a remote, a MOTU
   UltraLite mk5 — listed under each part below
-
-## Can I install just one part?
-
-- **Trigger Control** works entirely on its own.
-- **Source Switcher** works on its own.
-- **Remote Control**, **AirPlay + Spotify Volume Sync** and the **Web Control
-  UI** each require **Source Switcher**. It is the only program that applies tone,
-  EQ and speaker changes to CamillaDSP, and it tells the others how loud they
-  are allowed to go. Without it they would be stuck at a safe low volume and
-  their changes would never be heard. The installer adds it for you.
 
 ---
 
@@ -218,7 +206,7 @@ a keyboard (media remotes, USB IR receivers, presentation clickers;
 
 ### Setting it up
 
-1. Pair the remote with installer option **6**, or by hand:
+1. Pair the remote with `~/camilladsp/install.sh pair-remote`, or by hand:
 
    ```bash
    bluetoothctl power on
@@ -236,8 +224,8 @@ a keyboard (media remotes, USB IR receivers, presentation clickers;
    # e.g. ['HID Remote01 Keyboard', 'HID Remote01 Mouse', 'vc4-hdmi-0', 'pwr_button']
    ```
 
-3. The installer asks for that name. You can change it later in the settings
-   file, together with the volume limits:
+3. Put that name in the settings file (or pass `--remote-name` to
+   `install.sh install`), together with any volume limits:
 
    ```text
    REMOTE_NAME=HID Remote01 Keyboard
@@ -334,14 +322,13 @@ amount back as you turn the volume down, following the ISO 226 equal-loudness
 curves, so music sounds balanced at any level.
 
 It needs a patched CamillaDSP 4.1.3. The installer downloads a prebuilt copy
-(64-bit Raspberry Pi OS), so nothing is compiled on the Pi. Install All
-(option 1) installs it last; option 9 installs it on its own, or reinstalls
-it. A normal update never touches it. If the new engine doesn't start, your
+(64-bit Raspberry Pi OS), so nothing is compiled on the Pi. `install.sh
+install` installs (or reinstalls) it last; `update` never touches it. If the new engine doesn't start, your
 old CamillaDSP is put back.
 
 **Requirement:** `camilladsp.service` must start `/usr/local/bin/camilladsp`,
 because that's the file it replaces. If your CamillaDSP is somewhere else,
-Install All skips this step (and says so) and option 9 stops with the reason.
+`install` skips this step and says why.
 
 ### Calibrating it
 
@@ -385,8 +372,8 @@ still plays into the same ALSA Loopback, so the Source Switcher picks it up as
 
 A web page (port 8088) for the whole system: volume and mute, source choice,
 a parametric EQ with a response graph, loudness, speaker selection, service
-status and restarts, live input meters and logs. Install it with option
-**11**; it is not part of Install All.
+status and restarts, live input meters and logs. `install` includes it
+unless you pass `--no-ui`.
 
 ### On your phone
 
@@ -401,8 +388,9 @@ Chrome's ⋮ menu → Add to Home screen.
 
 ### Security — read this
 
-The UI can start and stop system services, so it runs as **root** by design. By default
-it is open to **anyone on your network, without a password**. Never expose it
+The UI runs as your user; the only root actions it can take are starting,
+stopping and restarting its listed services, through exact `sudo` rules. By
+default it is open to **anyone on your network, without a password**. Never expose it
 to the internet. You can lock it down in the settings file:
 
 | Setting | Default | Effect |
@@ -412,8 +400,7 @@ to the internet. You can lock it down in the settings file:
 | `INSTALLATION_UI_TOKEN` | *(empty)* | Set a secret to require it for any change |
 | `INSTALLATION_UI_ALLOWED_HOSTS` | *(empty)* | Extra names you open the UI by, comma-separated (e.g. `preamp.lan,pi.tailnet.ts.net`) |
 
-Restart it after a change: `sudo systemctl restart cdsp-control-ui`. Option 11
-offers to switch to `127.0.0.1` before it installs anything.
+Restart it after a change: `sudo systemctl restart cdsp-control-ui`.
 
 **This Pi only:** set `INSTALLATION_UI_HOST=127.0.0.1` and reach it from your
 laptop through an SSH tunnel:
@@ -443,7 +430,7 @@ and large or slow requests are cut off.
 ## Health Check
 
 When something sounds wrong, after an OS upgrade, or before asking for help,
-run the health check. Use installer option **12**, the **"Run health check"**
+run the health check. Use `~/camilladsp/install.sh diagnose`, the **"Run health check"**
 button on the web UI's Services tab, or:
 
 ```bash
@@ -459,8 +446,10 @@ and recent errors in the logs. It only reads — it never changes anything.
 
 ## Settings
 
-All your settings are in **`~/camilladsp/cdsp-automation.env`**. Updates
-never overwrite it. After changing it, restart the affected service (or
+Your settings are in **`~/camilladsp/cdsp-automation.env`**. A new install
+writes only the hardware ones (`CDSP_CONFIG_DIR`, `POWER_GPIO`, `MOTU_WS_URL`,
+`REMOTE_NAME`); add any other line from the table to change its default.
+Updates never overwrite the file. After changing it, restart the affected service (or
 re-run the installer's update).
 
 | Setting | Default | Used by |
@@ -551,7 +540,7 @@ Start with the [health check](#health-check) — it often names the problem.
 
 - Is the remote seen at all? Run the command from
   [step 2](#setting-it-up). If it's missing, check
-  `bluetoothctl devices Connected` and re-pair with option 6.
+  `bluetoothctl devices Connected` and re-pair with `install.sh pair-remote`.
 - `REMOTE_NAME` in the settings file must match the name **exactly**.
 - Test the buttons: `sudo systemctl stop cdsp-remote`, then
   `~/camilladsp/.venv/bin/python3 ~/camilladsp/scripts/cdsp_remote.py --learn`.
@@ -618,6 +607,7 @@ Start with the [health check](#health-check) — it often names the problem.
 
 ## What gets installed
 
+- `~/camilladsp/install.sh` — the installer, for `update` and the other commands
 - `~/camilladsp/scripts/` — the Python scripts
 - `~/camilladsp/configs/` — your CamillaDSP configs (you create these)
 - `~/camilladsp/.venv/` — a Python environment for the scripts
@@ -626,18 +616,19 @@ Start with the [health check](#health-check) — it often names the problem.
 - `/etc/cdsp-automation/` — optional site files (key map, speaker catalog,
   profiles)
 - The systemd services listed under [Managing services](#managing-services)
-- System packages: `python3-venv`, `python3-rpi-lgpio`, `alsa-utils`, `bluez`,
-  `wget`, `curl`, `git`. No compiler or Rust toolchain: the patched CamillaDSP
-  and librespot are downloaded prebuilt from this repository's GitHub releases
-  (built by `.github/workflows/prebuilt-binaries.yml`). On a CPU those releases
-  don't cover, install Rust 1.90+ and `pkg-config` yourself and set
-  `CDSP_AUTOMATION_BUILD_FROM_SOURCE=1` to compile them on the Pi instead.
-  An older install may have left `~/.cargo` and `~/.rustup` behind; nothing
-  uses them any more, and `rustup self uninstall` removes them.
-- Python packages: `pycamilladsp`, `websocket-client`, `evdev`, `pyyaml`
+- `/etc/sudoers.d/cdsp-automation` — the exact `systemctl` commands the
+  services may run as root
+- System packages: `python3-venv`, `python3-yaml`, `python3-websocket`,
+  `python3-evdev`, `alsa-utils`, `curl`, plus `python3-rpi-lgpio` with the
+  trigger and `bluez` for `pair-remote`. `pycamilladsp` goes into the venv
+  from a pinned commit. No compiler: the patched CamillaDSP and librespot are
+  downloaded prebuilt from this repository's GitHub releases. On a CPU those
+  don't cover, compile them from a checkout with Rust 1.90+ and
+  `CDSP_AUTOMATION_BUILD_FROM_SOURCE=1`. An older install may have left
+  `~/.cargo` and `~/.rustup` behind; `rustup self uninstall` removes them.
 
-Uninstall (option 10) removes the services, unit files and sudoers rules. It
-keeps your configs, settings and saved state.
+`uninstall` removes the services, unit files and sudoers rules. It keeps your
+configs, settings and saved state.
 
 ---
 

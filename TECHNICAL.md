@@ -15,8 +15,10 @@ unit loads with `EnvironmentFile=`: `CDSP_HOST`, `CDSP_PORT`,
 `INSTALLATION_UI_HOST`/`PORT`/`TOKEN`/`ALLOWED_HOSTS`. Other keys in the file are ignored.
 Small stdlib-only helpers several scripts share (atomic writes, lock files,
 the source override, env-file and JSON reads) live in `scripts/cdsp_common.py`.
-The AirPlay callback copy in `/usr/local/libexec` gets `settings.py` and
-`cdsp_common.py` beside it.
+The AirPlay/Spotify callback (`airplay_volume_bridge.py --notify...`) runs as
+Shairport's or librespot's user, so it gets a root-owned copy in
+`/usr/local/libexec` with exactly what it imports: `settings.py` and
+`cdsp_common.py`.
 
 ## Speaker-profile contract
 
@@ -211,11 +213,20 @@ I've created Python utilities that automate common tasks when using CamillaDSP o
 ## Installation
 
 ```bash
-wget https://raw.githubusercontent.com/m3gnus/cdsp-automation/main/install.sh -O install.sh
-chmod +x install.sh && ./install.sh
+curl -fsSL https://raw.githubusercontent.com/m3gnus/cdsp-automation/main/install.sh | bash -s -- install
 ```
 
-The installer provides a menu to install utilities individually or all at once, and sets up systemd services for each one. The entries that install a component depending on the source switcher (menu options 5, 8 and 11) install the switcher too when it is missing, say so before they act, and list it in their closing summary.
+`install.sh` takes a command: `install` (non-interactive; `--no-*` flags leave
+components out), `update`, `uninstall`, `status`, `diagnose`, `pair-remote`.
+With none it only prints usage, so a bare or menu-style invocation changes
+nothing. `install` always installs the source switcher, then writes
+`/etc/sudoers.d/cdsp-automation` (checked with `visudo -cf` first) before any
+unit starts. `update` reinstalls the units that exist, restarting each once,
+and aborts before any restart if pycamilladsp cannot be pinned. Every service
+runs as the install user; root is reached only through the exact `systemctl`
+commands in that sudoers file. The prebuilt CamillaDSP and librespot releases
+are named by a `RELEASE_TAG` each builder hard-codes; `--release-tag` computes
+it from the patch for CI, and a test keeps the two equal.
 
 Python 3.10 or newer is required.
 
@@ -535,8 +546,8 @@ the owned overlay; legacy stages are stripped when a config becomes active.
 
 ## 5. Web Control UI (optional)
 
-`scripts/web_ui.py` is a stdlib `http.server` dashboard installed by
-menu option 11 as `cdsp-control-ui.service`. Its front end is static files in
+`scripts/web_ui.py` is a stdlib `http.server` dashboard installed as
+`cdsp-control-ui.service`. Its front end is static files in
 `scripts/ui/` (`index.html`, `app.css`, `app.js`, `icon.svg`), installed next
 to the script and served from a fixed path-to-file map. It reuses the sibling modules
 in `scripts/` (`audio_eq.py`, `speaker_profiles.py`, `speaker_config.py`,
@@ -544,9 +555,12 @@ in `scripts/` (`audio_eq.py`, `speaker_profiles.py`, `speaker_config.py`,
 single-writer contract: every EQ or speaker edit goes through the persistent
 state files and is composed into the live config by the source switcher.
 
-The unit deliberately runs as root because the UI starts, stops and restarts
-services. Users who do not want a root web
-service simply skip this component — nothing else depends on it.
+The unit runs as the install user, with `SupplementaryGroups=systemd-journal`
+for the logs view. Its service buttons call `sudo -n /usr/bin/systemctl
+<action> <unit>`, each command listed exactly in the sudoers file; its own
+restart is `--no-block` and requested after the reply is sent. Amp-off is a
+plain `SIGUSR1` to the trigger, which runs as the same user. Nothing else
+depends on the UI (`--no-ui` skips it).
 
 ### Home screen and live updates
 
@@ -595,12 +609,12 @@ Two settings are opt-in, so that upgrading an existing install changes
 nothing until the operator chooses otherwise:
 
 - **`INSTALLATION_UI_HOST`** (default `0.0.0.0`) is the bind address. The
-  historical value is kept as the fallback in both `install.sh` and
-  `web_ui.py` so an upgrade cannot silently take a working UI away. Set it to
-  `127.0.0.1` for loopback only and reach the UI over an SSH tunnel
-  (`ssh -N -L 8088:127.0.0.1:8088 <user>@<pi>`). Menu option 11 prints the
-  address it is about to bind to and offers loopback before it asks to
-  install. `INSTALLATION_UI_PORT` (default `8088`) is read the same way. The
+  historical value is kept as the fallback so an upgrade cannot silently take
+  a working UI away. Set it to `127.0.0.1` (or install with `--ui-host
+  127.0.0.1`) for loopback only and reach the UI over an SSH tunnel
+  (`ssh -N -L 8088:127.0.0.1:8088 <user>@<pi>`); the installer notes an open,
+  token-less exposure. `INSTALLATION_UI_PORT` (default `8088`) is read the
+  same way. The
   unit deliberately carries no `Environment=INSTALLATION_UI_HOST` or
   `Environment=INSTALLATION_UI_PORT` line — either would shadow the operator's
   edit to `cdsp-automation.env`.
@@ -620,18 +634,7 @@ logs, keeps it in `localStorage`, scrubs it out of the address bar, and sends
 it on every request. If a state change comes back `401` it prompts once and
 retries once.
 
-This is authentication for a single trusted operator, not a login system, and
-it does not make the service less privileged. The remaining work is splitting
-the UI into an unprivileged web process and a narrowly scoped privileged
-helper, so that a flaw in the request handling is not automatically root; that
-is a larger change and has not been done.
-
-Because it shares the `flock` files with daemons that run as the install user,
-its unit sets `Group=` to the install group and `UMask=0007`, and the locks
-themselves are created `0660` — so whichever process reaches a lock first, the
-other can still open it. The installer additionally pre-creates the three
-static locks (`audio-eq.json.lock`, `audio-control.lock`,
-`speaker-selection.json.lock`) owned by the install user.
+This is authentication for a single trusted operator, not a login system.
 
 ---
 
@@ -679,9 +682,8 @@ they hold `FAILSAFE_VOLUME_LIMIT_DB`).
 - **Just Trigger** - For basic amp power control
 - **Just Source Switcher** - For automatic source selection, with the MOTU
   clock following the source
-- **Remote, volume bridge, web UI** - Each requires the Source Switcher; the
-  installer pulls it in rather than producing a component whose edits are
-  never applied
+- **Remote, volume bridge, web UI** - Each requires the Source Switcher, which
+  `install` always installs
 - **Compatible combinations** - Shared volume writers serialize through the
   audio-control lock
 

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by build_camilladsp_iso226.sh and build_librespot_volume_sync.sh.
 # The patched programs are compiled once by .github/workflows/prebuilt-binaries.yml
 # and published as release assets, so no Pi needs a Rust toolchain.  Set
@@ -5,6 +6,7 @@
 # Rust 1.90+ installed) to compile one there instead.
 
 RELEASES_URL="${CDSP_AUTOMATION_RELEASES_URL:-https://github.com/m3gnus/cdsp-automation/releases/download}"
+# shellcheck disable=SC2034 # read by the builders
 BUILD_FROM_SOURCE="${CDSP_AUTOMATION_BUILD_FROM_SOURCE:-0}"
 
 sha256_stream() {
@@ -58,7 +60,8 @@ fetch_release_asset() {
 
 # CI's build output: the binary and its checksum file, named for this CPU.
 publish_asset() {
-  local binary="$1" out_dir="$2" asset="$3-$(machine_arch)"
+  local binary="$1" out_dir="$2" asset
+  asset="$3-$(machine_arch)"
   mkdir -p "$out_dir"
   install -m 0755 "$binary" "$out_dir/$asset"
   printf '%s  %s\n' "$(sha256_stream < "$out_dir/$asset")" "$asset" > "$out_dir/$asset.sha256"

@@ -610,14 +610,14 @@ audit_operator_volume_limits() {
 # ---------------------------------------------------------------- commands
 
 cmd_install() {
-  local trigger=1 remote=1 volume_sync=1 engine=1 ui=1 remote_name="" ui_host=""
+  local trigger=1 remote=1 volume_sync=1 engine=1 control_ui=1 remote_name="" ui_host=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --no-trigger) trigger=0 ;;
       --no-remote) remote=0 ;;
       --no-volume-sync) volume_sync=0 ;;
       --no-engine) engine=0 ;;
-      --no-ui) ui=0 ;;
+      --no-ui) control_ui=0 ;;
       --remote-name|--ui-host)
         if [[ $# -lt 2 || -z "$2" || "$2" == *$'\n'* ]]; then
           echo "$1 needs a value" >&2
@@ -650,7 +650,7 @@ cmd_install() {
     install_airplay_volume_bridge || note_skip "AirPlay volume bridge: FAILED (Shairport settings were restored)"
     install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the output above)"
   fi
-  [[ "$ui" == 0 ]] || install_control_ui
+  [[ "$control_ui" == 0 ]] || install_control_ui
   # Last, so a download that dies on a network hiccup costs nothing else.
   [[ "$engine" == 0 ]] || install_iso226_engine_optional
   print_install_summary
