@@ -395,34 +395,31 @@ def update_tone_band(
     minimum_db: float = -12.0,
     maximum_db: float = 12.0,
 ) -> dict[str, Any]:
-    """Atomically adjust, or reset, a reserved persistent tone band."""
+    """Atomically adjust, or reset (``change_db`` None), a reserved tone band."""
     if band_id not in {"low", "high"}:
         raise ValueError("tone control must target reserved band 'low' or 'high'")
     if minimum_db > maximum_db or minimum_db < -12 or maximum_db > 12:
         raise ValueError("tone limits must be ordered within -12..12 dB")
-    with audio_state_lock(path):
-        state = read_audio_state(path)
-        band = next((item for item in state["bands"] if item["id"] == band_id), None)
-        if band is None:
-            raise ValueError(f"reserved tone band {band_id!r} is missing")
-        target = 0.0 if change_db is None else float(band["gain"]) + float(change_db)
-        band["gain"] = round(max(minimum_db, min(maximum_db, target)), 4)
-        state = normalize_audio_state(state, revision=state["revision"] + 1)
-        atomic_write_json(path, state)
-        return state
+    return _change_tone_bands(path, {band_id: change_db}, minimum_db, maximum_db)
 
 
 def reset_tone_bands(path: Path) -> dict[str, Any]:
     """Reset both reserved tone bands in one lock transaction and revision."""
+    return _change_tone_bands(path, {"low": None, "high": None}, -12.0, 12.0)
+
+
+def _change_tone_bands(
+    path: Path, changes: dict[str, float | None], minimum_db: float, maximum_db: float
+) -> dict[str, Any]:
     with audio_state_lock(path):
         state = read_audio_state(path)
-        for band_id in ("low", "high"):
-            band = next(
-                (item for item in state["bands"] if item["id"] == band_id), None
-            )
+        bands = {item["id"]: item for item in state["bands"]}
+        for band_id, change_db in changes.items():
+            band = bands.get(band_id)
             if band is None:
                 raise ValueError(f"reserved tone band {band_id!r} is missing")
-            band["gain"] = 0.0
+            target = 0.0 if change_db is None else float(band["gain"]) + float(change_db)
+            band["gain"] = round(max(minimum_db, min(maximum_db, target)), 4)
         state = normalize_audio_state(state, revision=state["revision"] + 1)
         atomic_write_json(path, state)
         return state
