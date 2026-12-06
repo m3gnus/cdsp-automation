@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import os
 import base64
+import os
 import re
 import shutil
 import sys
@@ -122,9 +122,40 @@ def _update_block(
     return "".join(lines[: start + 1] + body + settings + lines[end:])
 
 
+def _upsert_block(
+    text: str,
+    block: str,
+    keys: tuple[str, ...],
+    begin: str,
+    end_marker: str,
+    managed_settings: list[str] | None,
+    wrapper: tuple[str, str] | None,
+) -> str:
+    """Update ``block``; if it is missing, leave the text alone or, given
+    ``wrapper`` markers and settings, append a whole managed block."""
+    try:
+        return _update_block(text, block, keys, begin, end_marker, managed_settings)
+    except ValueError as exc:
+        if str(exc) != f"active {block} block not found":
+            raise
+    if managed_settings is None or wrapper is None:
+        return text
+    separator = "" if not text or text.endswith("\n") else "\n"
+    return (
+        text
+        + separator
+        + f"{wrapper[0]}\n"
+        + f"{block} =\n{{\n"
+        + f"    {begin}\n"
+        + "".join(managed_settings)
+        + f"    {end_marker}\n"
+        + "};\n"
+        + f"{wrapper[1]}\n"
+    )
+
+
 def update_general_block(text: str, callback: str | None) -> str:
-    general = None
-    dsp = None
+    general = dsp = diagnostics = session = None
     if callback is not None:
         general = [
             '    ignore_volume_control = "yes";\n',
@@ -133,101 +164,50 @@ def update_general_block(text: str, callback: str | None) -> str:
         # Shairport's optional DSP loudness is separate from volume handling.
         # Make it explicitly off so it can never stack with CamillaDSP ISO226.
         dsp = ['    loudness = "no";\n']
+        diagnostics = ['    statistics = "no";\n', "    log_verbosity = 1;\n"]
     updated = _update_block(
-        text,
-        "general",
-        GENERAL_KEYS,
-        GENERAL_BEGIN,
-        GENERAL_END,
-        general,
+        text, "general", GENERAL_KEYS, GENERAL_BEGIN, GENERAL_END, general
     )
-    try:
-        updated = _update_block(updated, "dsp", DSP_KEYS, DSP_BEGIN, DSP_END, dsp)
-    except ValueError as exc:
-        # A missing (or commented-only) DSP block means Shairport DSP loudness
-        # cannot be enabled by this config, so there is nothing to manage.
-        if str(exc) == "active dsp block not found":
-            pass
-        else:
-            raise
+    # A missing (or commented-only) DSP block means Shairport DSP loudness
+    # cannot be enabled by this config, so there is nothing to manage.
+    updated = _upsert_block(updated, "dsp", DSP_KEYS, DSP_BEGIN, DSP_END, dsp, None)
 
-    # Both spellings, so a block this tool created under the previous marker
-    # name is replaced instead of joined by a second one that Shairport's own
-    # config parser would then reject.
-    updated = _block_pattern(SESSION_BLOCK_BEGIN, SESSION_BLOCK_END).sub("\n", updated)
-    updated = _block_pattern(DIAGNOSTICS_BLOCK_BEGIN, DIAGNOSTICS_BLOCK_END).sub(
-        "\n", updated
+    # Drop blocks this tool appended earlier; they are re-appended below when
+    # still wanted, so --remove restores a config that never had them.
+    for block_begin, block_end in (
+        (SESSION_BLOCK_BEGIN, SESSION_BLOCK_END),
+        (DIAGNOSTICS_BLOCK_BEGIN, DIAGNOSTICS_BLOCK_END),
+    ):
+        updated = _block_pattern(block_begin, block_end).sub("\n", updated)
+
+    updated = _upsert_block(
+        updated,
+        "diagnostics",
+        DIAGNOSTICS_KEYS,
+        DIAGNOSTICS_BEGIN,
+        DIAGNOSTICS_END,
+        diagnostics,
+        (DIAGNOSTICS_BLOCK_BEGIN, DIAGNOSTICS_BLOCK_END),
     )
-
-    diagnostics_settings = None
-    if callback is not None:
-        diagnostics_settings = [
-            '    statistics = "no";\n',
-            "    log_verbosity = 1;\n",
-        ]
-    try:
-        updated = _update_block(
-            updated,
-            "diagnostics",
-            DIAGNOSTICS_KEYS,
-            DIAGNOSTICS_BEGIN,
-            DIAGNOSTICS_END,
-            diagnostics_settings,
-        )
-    except ValueError as exc:
-        if str(exc) != "active diagnostics block not found":
-            raise
-        if diagnostics_settings is not None:
-            separator = "" if not updated or updated.endswith("\n") else "\n"
-            updated = (
-                updated
-                + separator
-                + f"{DIAGNOSTICS_BLOCK_BEGIN}\n"
-                + "diagnostics =\n{\n"
-                + f"    {DIAGNOSTICS_BEGIN}\n"
-                + "".join(diagnostics_settings)
-                + f"    {DIAGNOSTICS_END}\n"
-                + "};\n"
-                + f"{DIAGNOSTICS_BLOCK_END}\n"
-            )
-
-    session_settings = None
     if callback is not None:
         suffix = " --notify"
         if not callback.endswith(suffix):
             raise ValueError("AirPlay callback must end with --notify")
         command = callback[: -len(suffix)]
-        session_settings = [
+        session = [
             f'    run_this_before_play_begins = "{command} --airplay-start";\n',
             f'    run_this_after_play_ends = "{command} --airplay-stop";\n',
             '    wait_for_completion = "yes";\n',
         ]
-    try:
-        return _update_block(
-            updated,
-            "sessioncontrol",
-            SESSION_KEYS,
-            SESSION_BEGIN,
-            SESSION_END,
-            session_settings,
-        )
-    except ValueError as exc:
-        if str(exc) != "active sessioncontrol block not found":
-            raise
-        if session_settings is None:
-            return updated
-        separator = "" if not updated or updated.endswith("\n") else "\n"
-        return (
-            updated
-            + separator
-            + f"{SESSION_BLOCK_BEGIN}\n"
-            + "sessioncontrol =\n{\n"
-            + f"    {SESSION_BEGIN}\n"
-            + "".join(session_settings)
-            + f"    {SESSION_END}\n"
-            + "};\n"
-            + f"{SESSION_BLOCK_END}\n"
-        )
+    return _upsert_block(
+        updated,
+        "sessioncontrol",
+        SESSION_KEYS,
+        SESSION_BEGIN,
+        SESSION_END,
+        session,
+        (SESSION_BLOCK_BEGIN, SESSION_BLOCK_END),
+    )
 
 
 def _managed_alsa_device(text: str) -> str | None:
@@ -260,15 +240,21 @@ def configure(
         return backup
     if not backup.exists():
         shutil.copy2(path, backup)
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-    ) as handle:
-        handle.write(updated)
-        handle.flush()
-        os.fsync(handle.fileno())
-        temporary = Path(handle.name)
-    temporary.chmod(path.stat().st_mode)
-    temporary.replace(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(updated)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.chmod(path.stat().st_mode)
+        temporary.replace(path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
     return backup
 
 
