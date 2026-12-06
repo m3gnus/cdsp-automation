@@ -1,8 +1,10 @@
-"""ISO 226 engine preflight: the gate that runs before any Rust toolchain work."""
+"""ISO 226 engine: the preflight gate, the prebuilt download, and rollback."""
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -74,7 +76,7 @@ class EnginePreflightTests(unittest.TestCase):
             )
             # Any toolchain use at all is a failure of the "preflight first"
             # contract, so these record instead of working.
-            for tool in ("git", "cargo", "rustc"):
+            for tool in ("git", "cargo", "rustc", "curl"):
                 self._shim(binaries, tool, f'echo "{tool}" >> "{log}"; exit 1')
 
             environment = os.environ.copy()
@@ -287,39 +289,48 @@ class EngineInstallRollbackTests(unittest.TestCase):
 
     STOCK = b"stock camilladsp from the distribution\n"
     PREVIOUS = b"ISO 226 camilladsp from an earlier successful install\n"
-    CANDIDATE = b"ISO 226 camilladsp candidate being installed\n"
+    # Executable: the installer runs `--version` on every candidate.
+    CANDIDATE = b"#!/bin/sh\n# ISO 226 camilladsp candidate being installed\nexit 0\n"
     FAILPOINTS = ("restart", "health", "show")
 
     RECEIPT = '{"engine":"Iso226","upstream_commit":"05e9cfcd","installed_at":1758326400}\n'
 
-    def _install(self, root: Path, failpoint: str = "") -> subprocess.CompletedProcess[str]:
+    def _install(
+        self, root: Path, failpoint: str = "", *, download: str = "ok"
+    ) -> subprocess.CompletedProcess[str]:
+        """``download``: ok, missing (no release) or tampered (bad checksum)."""
         binaries = root / "bin"
         binaries.mkdir(exist_ok=True)
         target = root / "camilladsp"
         candidate = root / "candidate"
         candidate.write_bytes(self.CANDIDATE)
+        checksum = hashlib.sha256(
+            self.CANDIDATE + (b"tampered" if download == "tampered" else b"")
+        ).hexdigest()
         restarts = root / "restarts"
         _shim(binaries, "sudo", 'exec "$@"')
         _shim(binaries, "sleep", "exit 0")
-        _shim(binaries, "rustc", 'echo "rustc 1.90.0 (shim)"')
+        _shim(binaries, "uname", "echo aarch64")
         _shim(
             binaries,
             "readlink",
             f'if [[ "${{@: -1}}" == /proc/* ]]; then echo {target}; '
             'else exec /usr/bin/readlink "$@"; fi',
         )
+        # The download is the only way in: any compiler use is a failure.
+        for tool in ("git", "cargo", "rustc"):
+            _shim(binaries, tool, f'echo "{tool}" >> {root / "toolchain.log"}; exit 1')
         _shim(
             binaries,
-            "git",
-            'if [[ "$1" == clone ]]; then mkdir -p "${@: -1}"; fi; exit 0',
-        )
-        _shim(
-            binaries,
-            "cargo",
-            'if [[ "$1" == build ]]; then\n'
-            '  manifest="${@: -1}"; out="$(dirname "$manifest")/target/release"\n'
-            f'  mkdir -p "$out" && cp {candidate} "$out/camilladsp"\n'
-            "fi\nexit 0",
+            "curl",
+            f'printf "%s\\n" "${{@: -1}}" >> {root / "downloads.log"}\n'
+            f'[[ "{download}" == missing ]] && exit 22\n'
+            'url="${@: -1}"; out=""\n'
+            'while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && { out="$2"; shift; }; shift; done\n'
+            'case "$url" in\n'
+            f'  *.sha256) echo "{checksum}  camilladsp-aarch64" > "$out" ;;\n'
+            f'  *) cp {candidate} "$out" ;;\n'
+            "esac",
         )
         _shim(
             binaries,
@@ -414,6 +425,79 @@ class EngineInstallRollbackTests(unittest.TestCase):
                 self.assertFalse((root / "iso226-engine.json").exists())
                 self.assertFalse((root / "camilladsp.pre-iso226").exists())
 
+
+class EngineDownloadTests(unittest.TestCase):
+    """No Pi compiles Rust: the engine arrives prebuilt and checksummed."""
+
+    STOCK = EngineInstallRollbackTests.STOCK
+    CANDIDATE = EngineInstallRollbackTests.CANDIDATE
+    _install = EngineInstallRollbackTests._install
+
+    def test_install_downloads_the_patch_release_and_never_compiles(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "camilladsp").write_bytes(self.STOCK)
+
+            result = self._install(root)
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((root / "toolchain.log").exists())
+            tag = subprocess.run(
+                ["bash", str(BUILDER), "--release-tag"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            urls = (root / "downloads.log").read_text(encoding="utf-8").split()
+            base = f"https://github.com/m3gnus/cdsp-automation/releases/download/{tag}"
+            self.assertEqual(
+                urls, [f"{base}/camilladsp-aarch64", f"{base}/camilladsp-aarch64.sha256"]
+            )
+
+    def test_a_checksum_mismatch_never_reaches_the_running_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "camilladsp").write_bytes(self.STOCK)
+
+            result = self._install(root, download="tampered")
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match its published checksum", result.stderr)
+            self.assertEqual((root / "camilladsp").read_bytes(), self.STOCK)
+            self.assertNotIn("restart", (root / "systemctl.log").read_text())
+
+    def test_a_missing_release_says_how_to_compile_instead(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "camilladsp").write_bytes(self.STOCK)
+
+            result = self._install(root, download="missing")
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("CDSP_AUTOMATION_BUILD_FROM_SOURCE=1", result.stderr)
+            self.assertEqual((root / "camilladsp").read_bytes(), self.STOCK)
+            self.assertFalse((root / "iso226-engine.json").exists())
+
+    def test_the_release_tag_follows_the_patch(self) -> None:
+        """CI publishes under this tag, so a changed patch needs a new release."""
+
+        def tag(builder: Path) -> str:
+            return subprocess.run(
+                ["bash", str(builder), "--release-tag"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+
+        pinned = tag(BUILDER)
+        self.assertRegex(pinned, r"^camilladsp-iso226-[0-9a-f]{12}$")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "camilladsp-iso226").mkdir()
+            copy = root / "scripts" / BUILDER.name
+            copy.write_bytes(BUILDER.read_bytes())
+            patch = root / "camilladsp-iso226" / "camilladsp-v4.1.3-iso226.patch"
+            patch.write_text("a different patch\n", encoding="utf-8")
+            changed = tag(copy)
+        self.assertTrue(re.match(r"^camilladsp-iso226-[0-9a-f]{12}$", changed), changed)
+        self.assertNotEqual(changed, pinned)
 
 if __name__ == "__main__":
     unittest.main()

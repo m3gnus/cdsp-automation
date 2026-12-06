@@ -271,15 +271,10 @@ PYEOF
 install_dependencies() {
   echo "Installing system and Python dependencies..."
   sudo apt update
-  sudo apt install -y python3-venv python3-rpi-lgpio alsa-utils bluez wget curl git cargo build-essential pkg-config libasound2-dev libssl-dev
-
-  export PATH="$HOME/.cargo/bin:$PATH"
-  # Without the command check awk sees no input, never runs its action, and
-  # exits 0 — so a missing rustc would silently look new enough.
-  if ! command -v rustc >/dev/null 2>&1 || ! rustc --version | awk '{print $2}' | awk -F. '{exit !($1 > 1 || ($1 == 1 && $2 >= 90))}'; then
-    echo "Installing the pinned Rust 1.90 toolchain required by CamillaDSP 4.1.3..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.90.0
-  fi
+  # No compiler: the patched CamillaDSP and librespot are downloaded prebuilt
+  # (see .github/workflows/prebuilt-binaries.yml).  git is for pip's pinned
+  # pycamilladsp, curl for those downloads.
+  sudo apt install -y python3-venv python3-rpi-lgpio alsa-utils bluez wget curl git
 
   ensure_venv
   # Activate venv for pip installs.
@@ -654,7 +649,7 @@ install_spotify_volume_sync() {
     note_skip "Spotify volume sync: SKIPPED (raspotify.service is not installed; install raspotify, then re-run menu option 8)"
     return 0
   fi
-  echo "Building the pinned Spotify Connect volume-sync receiver..."
+  echo "Installing the pinned Spotify Connect volume-sync receiver..."
   SPOTIFY_ALSA_DEVICE="$(get_env_value SPOTIFY_ALSA_DEVICE)" \
   "$SCRIPTS_DIR/build_librespot_volume_sync.sh" "$BASE_DIR/librespot-volume-sync/librespot-v0.8.0-volume-sync.patch"
 }
@@ -745,10 +740,10 @@ install_iso226_engine() {
   if [[ -n "$config_dir" ]]; then
     builder_env=("CDSP_CONFIG_DIR=$config_dir")
   fi
-  echo "Building the pinned CamillaDSP 4.1.3 ISO 226 engine..."
-  # The builder preflights the running engine before it checks for a toolchain
-  # or clones anything, and reserves status 3 for "this engine cannot be
-  # replaced here" so a skip is never confused with a broken build.
+  echo "Installing the pinned CamillaDSP 4.1.3 ISO 226 engine..."
+  # The builder preflights the running engine before it downloads anything,
+  # and reserves status 3 for "this engine cannot be replaced here" so a skip
+  # is never confused with a broken install.
   env ${builder_env[@]+"${builder_env[@]}"} "$SCRIPTS_DIR/build_camilladsp_iso226.sh" "$BASE_DIR/camilladsp-iso226/camilladsp-v4.1.3-iso226.patch" || status=$?
   if [[ "$status" -eq 3 ]]; then
     echo "The ISO 226 engine replaces /usr/local/bin/camilladsp; see the README prerequisite." >&2
@@ -771,7 +766,7 @@ install_iso226_engine_optional() {
   case "$status" in
     0) ;;
     3) note_skip "ISO 226 loudness engine: SKIPPED (CamillaDSP does not run from /usr/local/bin/camilladsp)" ;;
-    *) note_skip "ISO 226 loudness engine: FAILED (see the build output above)" ;;
+    *) note_skip "ISO 226 loudness engine: FAILED (see the output above)" ;;
   esac
 }
 
@@ -801,7 +796,7 @@ refresh_installed_units() {
     create_unit "Remote Control" cdsp_remote.py cdsp-remote
   fi
   if [[ -f "$SPOTIFY_DROPIN_PATH" ]]; then
-    install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the build output above)"
+    install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the output above)"
   fi
   if systemctl list-unit-files --no-legend cdsp-control-ui.service 2>/dev/null | grep -q '^cdsp-control-ui.service'; then
     install_control_ui
@@ -873,8 +868,8 @@ install_all() {
   install_source_switcher
   install_remote
   install_airplay_volume_bridge || note_skip "AirPlay volume bridge: FAILED (Shairport settings were restored)"
-  install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the build output above)"
-  # Last, so a compile that dies on a network hiccup cannot cost every other
+  install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the output above)"
+  # Last, so a download that dies on a network hiccup cannot cost every other
   # component in the run.
   install_iso226_engine_optional
   print_install_summary
@@ -884,7 +879,7 @@ install_network_volume_sync() {
   reset_install_notes
   prepare_install
   install_airplay_volume_bridge || note_skip "AirPlay volume bridge: FAILED (Shairport settings were restored)"
-  install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the build output above)"
+  install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the output above)"
   print_install_summary
 }
 
@@ -902,12 +897,12 @@ update_utilities() {
     return 1
   fi
   deactivate
-  # Deliberately no engine rebuild: that would replace the running CamillaDSP
+  # Deliberately no engine reinstall: that would replace the running CamillaDSP
   # binary and restart it, which a routine update must never do.  Menu option 9
-  # rebuilds it when the operator asks for it.
+  # reinstalls it when the operator asks for it.
   if [[ -f "$STATE_DIR/iso226-engine.json" ]]; then
     echo "An ISO 226 engine is installed and was left running untouched."
-    echo "Run menu option 9 to rebuild it against the downloaded pinned patch."
+    echo "Run menu option 9 to reinstall it for the downloaded pinned patch."
   fi
   audit_operator_volume_limits
   if source_switcher_present; then

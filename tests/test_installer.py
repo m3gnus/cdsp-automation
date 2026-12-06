@@ -917,6 +917,14 @@ if write_marker digest; then echo UNSAFE-ACCEPTED; fi
             self.assertIn("status=1", output)
             self.assertIn("did not end up at commit", output)
 
+    def test_dependencies_install_no_compiler_or_rust_toolchain(self) -> None:
+        """The patched engines arrive prebuilt; a Pi never compiles Rust."""
+        installer = INSTALLER.read_text(encoding="utf-8")
+        body = installer.split("install_dependencies() {", 1)[1].split("\n}", 1)[0]
+        for needle in ("cargo", "rustup", "rustc", "build-essential", "-dev"):
+            self.assertNotIn(needle, body, needle)
+        self.assertNotIn("sh.rustup.rs", installer)
+
     def test_spotify_sync_skips_loudly_when_raspotify_is_absent(self) -> None:
         """No unit means no clone, no cargo, and no aborted installer."""
         with tempfile.TemporaryDirectory() as directory:

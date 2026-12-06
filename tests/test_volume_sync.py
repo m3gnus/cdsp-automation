@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -321,6 +323,62 @@ if marker_matches "different"; then echo "any-digest-accepted" >> {log!s}; else 
             self.assertTrue(
                     marker.read_text(encoding="utf-8").startswith("cdsp-volume-sync/2 ")
             )
+
+    def _fetch(self, root: Path, checksum: str) -> subprocess.CompletedProcess[str]:
+        """Run the real fetch_candidate with curl standing in for GitHub."""
+        build = root / "build"
+        build.mkdir()
+        command = f"""
+set -euo pipefail
+source {BUILDER!s}
+uname() {{ echo aarch64; }}
+curl() {{
+  local url="${{@: -1}}" out=""
+  printf '%s\\n' "$url" >> {root / "urls.log"}
+  while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && {{ out="$2"; shift; }}; shift; done
+  case "$url" in
+    *.sha256) echo "{checksum}  librespot-cdsp-aarch64" > "$out" ;;
+    *) printf 'receiver' > "$out" ;;
+  esac
+}}
+BUILD_DIR={build!s}
+patch={REPOSITORY / "librespot-volume-sync" / "librespot-v0.8.0-volume-sync.patch"}
+echo "tag=$(release_tag "$patch")"
+candidate="$(fetch_candidate "$patch")" || {{ echo "status=$?"; exit 0; }}
+echo "candidate=$candidate"
+"""
+        return subprocess.run(
+            ["bash", "-c", command], capture_output=True, text=True,
+            env=os.environ.copy(), check=False,
+        )
+
+    def test_receiver_is_downloaded_for_its_patch_and_checksummed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = hashlib.sha256(b"receiver").hexdigest()
+            result = self._fetch(root, good)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            tag = re.search(r"^tag=(librespot-cdsp-[0-9a-f]{12})$", result.stdout, re.M)
+            self.assertIsNotNone(tag, result.stdout)
+            base = f"https://github.com/m3gnus/cdsp-automation/releases/download/{tag.group(1)}"
+            self.assertEqual(
+                (root / "urls.log").read_text().split(),
+                [f"{base}/librespot-cdsp-aarch64", f"{base}/librespot-cdsp-aarch64.sha256"],
+            )
+            self.assertIn(f"candidate={root / 'build' / 'librespot-cdsp'}", result.stdout)
+            self.assertTrue(os.access(root / "build" / "librespot-cdsp", os.X_OK))
+
+            with tempfile.TemporaryDirectory() as other:
+                tampered = self._fetch(Path(other), "0" * 64)
+            self.assertIn("status=1", tampered.stdout)
+            self.assertIn("does not match its published checksum", tampered.stderr)
+
+    def test_receiver_install_compiles_only_when_asked(self) -> None:
+        builder = BUILDER.read_text(encoding="utf-8")
+        main = builder.split("main() {", 1)[1]
+        self.assertIn('if [[ "$BUILD_FROM_SOURCE" == 1 ]]; then', main)
+        self.assertIn('candidate="$(fetch_candidate "$patch_file")"', main)
+        self.assertNotIn("\n    cargo ", main)
 
     def test_uninstall_removes_the_receiver(self) -> None:
         builder = BUILDER.read_text(encoding="utf-8")

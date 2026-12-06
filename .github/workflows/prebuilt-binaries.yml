@@ -1,0 +1,73 @@
+# Compiles the two patched Rust programs once, so a Raspberry Pi only ever
+# downloads them.  Each patch gets its own release, tagged from a digest of the
+# pinned upstream commit and the patch itself (the builder's --release-tag), so
+# a changed patch is published under a new tag and an unchanged one is skipped.
+name: Prebuilt binaries
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - camilladsp-iso226/**
+      - librespot-volume-sync/**
+      - scripts/build_camilladsp_iso226.sh
+      - scripts/build_librespot_volume_sync.sh
+      - .github/workflows/prebuilt-binaries.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.builder }}
+    # Native 64-bit ARM, the CPU of 64-bit Raspberry Pi OS.
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        builder:
+          - build_camilladsp_iso226.sh
+          - build_librespot_volume_sync.sh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find this patch's release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(bash "scripts/${{ matrix.builder }}" --release-tag)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$tag is already published."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Debian bookworm matches Raspberry Pi OS bookworm's glibc, and a binary
+      # linked against it also runs on the newer trixie release.
+      - name: Build in Debian bookworm
+        if: steps.release.outputs.published == 'false'
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src debian:bookworm bash -euo pipefail -c '
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git build-essential pkg-config libasound2-dev libssl-dev
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain 1.90.0
+            . "$HOME/.cargo/env"
+            bash "scripts/${{ matrix.builder }}" --build-only dist
+          '
+
+      - name: Publish
+        if: steps.release.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" dist
+          gh release create "${{ steps.release.outputs.tag }}" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "${{ steps.release.outputs.tag }}" \
+            --notes "Prebuilt by ${{ matrix.builder }} from $GITHUB_SHA. install.sh downloads this; nothing here needs installing by hand."

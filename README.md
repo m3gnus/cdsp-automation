@@ -38,7 +38,7 @@ Then pick from the menu:
 6. **Pair Bluetooth Remote**
 7. **Show Service Status**
 8. **Install AirPlay + Spotify Volume Sync**
-9. **Install ISO 226 Loudness Engine** — also rebuilds it
+9. **Install ISO 226 Loudness Engine** — also reinstalls it
 10. **Uninstall All Utilities** — asks first; your configs and settings are kept
 11. **Install Web Control UI** — optional; asks first
 12. **Run Health Check**
@@ -307,8 +307,8 @@ on the remote or web UI and the Spotify slider on your phone moves too.
 
 - **AirPlay:** `shairport-sync`. The installer backs up its config, changes
   only the volume settings, and puts the original back on uninstall.
-- **Spotify:** a `raspotify` service. The installer builds a patched
-  librespot 0.8.0 and switches back automatically if it doesn't start
+- **Spotify:** a `raspotify` service. The installer downloads a prebuilt
+  patched librespot 0.8.0 and switches back automatically if it doesn't start
   properly. Without `raspotify` this step is skipped. It uses raspotify's
   output device; set `SPOTIFY_ALSA_DEVICE` (see `aplay -L`) only to override
   it.
@@ -333,9 +333,11 @@ Our ears hear less bass and treble at low volume. This adds just the right
 amount back as you turn the volume down, following the ISO 226 equal-loudness
 curves, so music sounds balanced at any level.
 
-It needs a patched CamillaDSP 4.1.3. Install All (option 1) builds it last;
-option 9 builds it on its own, or rebuilds it. A normal update never touches
-it. If the new build doesn't start, your old CamillaDSP is put back.
+It needs a patched CamillaDSP 4.1.3. The installer downloads a prebuilt copy
+(64-bit Raspberry Pi OS), so nothing is compiled on the Pi. Install All
+(option 1) installs it last; option 9 installs it on its own, or reinstalls
+it. A normal update never touches it. If the new engine doesn't start, your
+old CamillaDSP is put back.
 
 **Requirement:** `camilladsp.service` must start `/usr/local/bin/camilladsp`,
 because that's the file it replaces. If your CamillaDSP is somewhere else,
@@ -359,7 +361,7 @@ After that, the correction follows both the CamillaDSP volume and the MOTU
 output. So a source that plays with the MOTU at 0 dB instead of −6 dB gets
 the right correction for how loud it really is. Leave the MOTU field empty to
 calibrate on the CamillaDSP volume alone. If you built the engine before this
-MOTU feature existed, rebuild it with option **9** to avoid a small click when
+MOTU feature existed, reinstall it with option **9** to avoid a small click when
 the MOTU level changes.
 
 Technical background (accuracy, filter design) is in
@@ -625,9 +627,13 @@ Start with the [health check](#health-check) — it often names the problem.
   profiles)
 - The systemd services listed under [Managing services](#managing-services)
 - System packages: `python3-venv`, `python3-rpi-lgpio`, `alsa-utils`, `bluez`,
-  `wget`, `curl`, `git`, plus build tools (`cargo`, `build-essential`,
-  `pkg-config`, `libasound2-dev`, `libssl-dev`) for the patched CamillaDSP and
-  librespot
+  `wget`, `curl`, `git`. No compiler or Rust toolchain: the patched CamillaDSP
+  and librespot are downloaded prebuilt from this repository's GitHub releases
+  (built by `.github/workflows/prebuilt-binaries.yml`). On a CPU those releases
+  don't cover, install Rust 1.90+ and `pkg-config` yourself and set
+  `CDSP_AUTOMATION_BUILD_FROM_SOURCE=1` to compile them on the Pi instead.
+  An older install may have left `~/.cargo` and `~/.rustup` behind; nothing
+  uses them any more, and `rustup self uninstall` removes them.
 - Python packages: `pycamilladsp`, `websocket-client`, `evdev`, `pyyaml`
 
 Uninstall (option 10) removes the services, unit files and sudoers rules. It
