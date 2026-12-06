@@ -373,9 +373,12 @@ create_unit() {
       fi
       ;;
     cdsp-control-ui)
+      # The UI used to run as root, so an INSTALLATION_UI_PORT below 1024
+      # must keep binding now that it runs as the install user.
+      service_extra="AmbientCapabilities=CAP_NET_BIND_SERVICE"
       # For the logs view (journalctl -u).
       if getent group systemd-journal >/dev/null; then
-        service_extra="SupplementaryGroups=systemd-journal"
+        service_extra+=$'\nSupplementaryGroups=systemd-journal'
       fi
       ;;
   esac
@@ -650,7 +653,11 @@ cmd_install() {
     install_airplay_volume_bridge || note_skip "AirPlay volume bridge: FAILED (Shairport settings were restored)"
     install_spotify_volume_sync || note_skip "Spotify volume sync: FAILED (see the output above)"
   fi
-  [[ "$control_ui" == 0 ]] || install_control_ui
+  # --no-ui skips a new UI, but one already here is still moved off the old
+  # root unit onto the unprivileged one.
+  if [[ "$control_ui" == 1 ]] || unit_installed cdsp-control-ui; then
+    install_control_ui
+  fi
   # Last, so a download that dies on a network hiccup costs nothing else.
   [[ "$engine" == 0 ]] || install_iso226_engine_optional
   print_install_summary

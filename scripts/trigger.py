@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import os
 import signal
-import threading
 import time
+from types import SimpleNamespace
 
 import RPi.GPIO as GPIO
 from camilladsp import CamillaClient
@@ -30,7 +30,13 @@ def reset_camilladsp_client(client: CamillaClient) -> CamillaClient:
     return CamillaClient(CAMILLA_IP, CAMILLA_PORT)
 
 
-def relay_control(stop: threading.Event, manual_off: threading.Event) -> None:
+def relay_control(flags: SimpleNamespace, sleep=time.sleep) -> None:
+    """Drive the relay until ``flags.stop``; ``flags.manual_off`` is an amp-off request.
+
+    Signal handlers only assign these plain attributes.  A threading.Event
+    here could deadlock: its set() takes a lock the interrupted main thread
+    may already hold, and the relay-off in ``finally`` would never run.
+    """
     cdsp = CamillaClient(CAMILLA_IP, CAMILLA_PORT)
     silence_seconds = 0.0
     relay_on = False
@@ -42,12 +48,12 @@ def relay_control(stop: threading.Event, manual_off: threading.Event) -> None:
     GPIO.setup(POWER_GPIO, GPIO.OUT, initial=GPIO.LOW)
 
     try:
-        while not stop.is_set():
+        while not flags.stop:
             # Handled before touching CamillaDSP, so a manual off works even
             # while it is unreachable. Audio still present must not undo it on
             # the next poll; the first silent reading re-arms the trigger.
-            if manual_off.is_set():
-                manual_off.clear()
+            if flags.manual_off:
+                flags.manual_off = False
                 GPIO.output(POWER_GPIO, GPIO.LOW)
                 relay_on = False
                 silence_seconds = 0.0
@@ -85,10 +91,10 @@ def relay_control(stop: threading.Event, manual_off: threading.Event) -> None:
                     last_error_message = message
                     next_error_log = now + 30
                 cdsp = reset_camilladsp_client(cdsp)
-                stop.wait(2)
+                sleep(2)
                 continue
 
-            stop.wait(CHECK_INTERVAL)
+            sleep(CHECK_INTERVAL)
     finally:
         try:
             GPIO.output(POWER_GPIO, GPIO.LOW)
@@ -97,12 +103,18 @@ def relay_control(stop: threading.Event, manual_off: threading.Event) -> None:
 
 
 def main() -> int:
-    stop = threading.Event()
-    manual_off = threading.Event()
+    flags = SimpleNamespace(stop=False, manual_off=False)
+
+    def request_stop(_sig, _frame) -> None:
+        flags.stop = True
+
+    def request_off(_sig, _frame) -> None:
+        flags.manual_off = True
+
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, lambda _sig, _frame: stop.set())
-    signal.signal(signal.SIGUSR1, lambda _sig, _frame: manual_off.set())
-    relay_control(stop, manual_off)
+        signal.signal(signum, request_stop)
+    signal.signal(signal.SIGUSR1, request_off)
+    relay_control(flags)
     return 0
 
 

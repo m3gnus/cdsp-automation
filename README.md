@@ -45,6 +45,14 @@ Later, use the copy the installer keeps:
 
 Run with no command, it only prints this list.
 
+**Upgrading an install from before December 2026** (it used a numbered menu):
+the old installer's own "Update" option cannot fetch the new shared files and
+leaves the services unable to start. Fetch the new installer once instead:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/m3gnus/cdsp-automation/main/install.sh | bash -s -- update
+```
+
 **After installing**, create your CamillaDSP configs (see
 [Source Switcher](#source-switcher)) and check the few hardware settings in
 `~/camilladsp/cdsp-automation.env` (see [Settings](#settings)).
