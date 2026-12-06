@@ -247,24 +247,27 @@ class InstallerTests(unittest.TestCase):
 
     def test_every_script_is_fetched_from_github_when_piped(self) -> None:
         tracked = subprocess.run(
-            ["git", "ls-files", "scripts/*.py", "scripts/*.sh"], cwd=REPOSITORY,
+            ["git", "ls-files", "scripts/*.py", "scripts/*.sh", "scripts/ui"], cwd=REPOSITORY,
             capture_output=True, text=True, check=True,
         ).stdout.split()
         output = self._run("\n".join([
             'REPO_DIR=""',
+            'mkdir -p "$SCRIPTS_DIR/fonts"',
             'curl() { local out; while [[ $# -gt 1 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done; '
             'printf "%s\\n" "$1" >> "$LOG"; : > "$out"; }',
             "download_scripts",
+            '[[ ! -e "$SCRIPTS_DIR/fonts" ]] || echo FONTS-KEPT',
         ]))
         base = "https://raw.githubusercontent.com/m3gnus/cdsp-automation/main/"
         fetched = [url.removeprefix(base) for url in self._steps()]
         self.assertEqual(
-            sorted(f for f in fetched if not f.startswith("scripts/fonts/") and f != "install.sh"),
-            sorted(tracked),
+            sorted(f for f in fetched if f != "install.sh"), sorted(tracked)
         )
         self.assertIn("install.sh", fetched)
         # The Pi needs no patch files: the builders pin their release tags.
         self.assertFalse(any(f.endswith(".patch") for f in fetched), output)
+        # The fonts directory of earlier releases goes.
+        self.assertNotIn("FONTS-KEPT", output)
 
     def test_new_env_file_holds_only_site_values_and_an_old_one_is_kept(self) -> None:
         self._run('ensure_env_file\ncat "$ENV_FILE" >> "$LOG"')

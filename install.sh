@@ -76,6 +76,8 @@ SCRIPT_FILES=(
   airplay_volume_bridge.py configure_shairport.py motu_volume.py source_volume.py
   remote_keymap.py diagnose.py web_ui.py
   build_camilladsp_iso226.sh build_librespot_volume_sync.sh prebuilt_release.sh
+  # The control UI's page, served from beside web_ui.py.
+  ui/index.html ui/app.css ui/app.js ui/icon.svg
 )
 # Exactly what `airplay_volume_bridge.py --notify...` imports.  Shairport and
 # librespot run that callback as their own users, which may not be able to
@@ -253,6 +255,7 @@ download_scripts() {
   local file
   echo "Fetching scripts..."
   ensure_env_file
+  mkdir -p "$SCRIPTS_DIR/ui"
   for file in "${SCRIPT_FILES[@]}"; do
     fetch_file "scripts/$file" "$SCRIPTS_DIR/$file"
   done
@@ -260,12 +263,8 @@ download_scripts() {
   # Kept beside the install, so `~/camilladsp/install.sh update` works.
   fetch_file install.sh "$BASE_DIR/install.sh"
   chmod +x "$BASE_DIR/install.sh"
-  # The control UI serves these itself and falls back to Google's copy.
-  mkdir -p "$SCRIPTS_DIR/fonts"
-  for file in inter-tight.woff2 ibm-plex-mono-400.woff2 ibm-plex-mono-500.woff2 syne.woff2 OFL.txt; do
-    fetch_file "scripts/fonts/$file" "$SCRIPTS_DIR/fonts/$file" 2>/dev/null \
-      || echo "Could not fetch fonts/$file; the control UI will use Google's copy."
-  done
+  # Served by the control UI of earlier releases.
+  rm -rf "$SCRIPTS_DIR/fonts"
 }
 
 ensure_audio_state_storage() {

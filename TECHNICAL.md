@@ -535,8 +535,10 @@ the owned overlay; legacy stages are stripped when a config becomes active.
 
 ## 5. Web Control UI (optional)
 
-`scripts/web_ui.py` is a single-file stdlib `http.server` dashboard installed
-by menu option 11 as `cdsp-control-ui.service`. It reuses the sibling modules
+`scripts/web_ui.py` is a stdlib `http.server` dashboard installed by
+menu option 11 as `cdsp-control-ui.service`. Its front end is static files in
+`scripts/ui/` (`index.html`, `app.css`, `app.js`, `icon.svg`), installed next
+to the script and served from a fixed path-to-file map. It reuses the sibling modules
 in `scripts/` (`audio_eq.py`, `speaker_profiles.py`, `speaker_config.py`,
 `speaker_xo.py`) and the shared `cdsp-automation.env`, and it respects the
 single-writer contract: every EQ or speaker edit goes through the persistent
@@ -549,23 +551,19 @@ service simply skip this component — nothing else depends on it.
 ### Home screen and live updates
 
 The page is installable as a home-screen app: `/manifest.webmanifest`
-(standalone, `start_url` `/#home`) and icons drawn by the server itself
-(`/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`, PNGs
-encoded with `zlib`, so the UI stays one stdlib file). There is no service
-worker: browsers only register one in a secure context, and the UI is plain
-HTTP on the LAN.
+(standalone, `start_url` `/#home`) with one static SVG icon (`/icon.svg`).
+There is no service worker: browsers only register one in a secure context,
+and the UI is plain HTTP on the LAN.
 
-`GET /api/events` is a Server-Sent Events stream of `live_snapshot()`: the
-CamillaDSP level, volume, mute, state, ceiling, the source and override mode,
-and the switcher's published MOTU status. All streams share one snapshot,
-refreshed at most every `LIVE_INTERVAL_SECONDS` (0.5 s) on the same
-persistent read-only CamillaDSP client as the level meter, and a message is
-sent only when it changed (a comment line every 15 s keeps idle connections
-open). At most `LIVE_MAX_STREAMS` (8) streams are served, each ends after 30
-minutes (EventSource reconnects by itself), and the page closes its stream
-while hidden. With the stream connected the page drops its 800 ms level poll
-and runs the full status sweep every 20 s instead of every 5 s. Like every
-GET it is ungated; it only reads.
+While the page is visible it polls two endpoints, and neither while hidden:
+`GET /api/live` every second and `GET /api/status` every ten seconds.
+`/api/live` returns `live_snapshot()`: the CamillaDSP level, volume, mute,
+state and ceiling, the source and override mode, and the switcher's published
+MOTU status. All pages share one snapshot, reused for
+`LIVE_CACHE_SECONDS` (0.4 s) and read on one persistent read-only CamillaDSP
+connection. `/api/status` is the full sweep (services, speaker profile,
+source availability, per-source volumes, site name). Like every GET both are
+ungated; they only read.
 
 ### Request guards
 

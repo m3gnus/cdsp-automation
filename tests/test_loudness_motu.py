@@ -155,15 +155,6 @@ def _switch_keeping_eq(tmp_path, client, motu, order):
         switcher.apply_config(client, str(target_path), target=target, remember_volumes=True)
 
 
-def test_the_calibration_card_offers_the_motu_level() -> None:
-    import web_ui
-
-    page = web_ui.HTML
-    assert 'id="loudnessMotu"' in page and 'placeholder="not included"' in page
-    assert 'id="loudnessUseCurrent"' in page
-    assert 'audioState.loudness.reference_motu_db = raw === "" ? null : Number(raw);' in page
-
-
 def test_the_engine_patch_crossfades_parameter_changes() -> None:
     patch_text = (
         Path(__file__).resolve().parents[1]
