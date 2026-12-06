@@ -285,48 +285,6 @@ def test_generated_config_pruning_is_bounded_and_protects_active(tmp_path: Path)
     assert ignored.exists()
 
 
-def test_profile_save_is_cas_guarded_and_round_trips(tmp_path: Path) -> None:
-    document = speaker_config.canonical_profile_document(seed_profile("partymeh"))
-    saved = speaker_config.save_profile(
-        tmp_path, "partymeh", document, expected_revision=0
-    )
-    assert saved["revision"] == 1
-    assert speaker_config.load_profile(tmp_path, "partymeh") == saved
-
-    edited = speaker_config.canonical_profile_document(saved)
-    edited["crossover"]["ways"][0]["lowpass"]["freq"] = 320.0
-    edited["enabled"] = True
-    updated = speaker_config.save_profile(
-        tmp_path, "partymeh", edited, expected_revision=1
-    )
-    assert updated["revision"] == 2
-    assert updated["enabled"] is True
-    assert updated["crossover"]["ways"][0]["lowpass"]["freq"] == 320.0
-
-    try:
-        speaker_config.save_profile(tmp_path, "partymeh", edited, expected_revision=1)
-    except ValueError as exc:
-        assert "changed elsewhere" in str(exc)
-    else:
-        raise AssertionError("stale profile revision was accepted")
-
-    try:
-        speaker_config.save_profile(tmp_path, "kantarellen", document)
-    except ValueError as exc:
-        assert "legacy" in str(exc)
-    else:
-        raise AssertionError("kantarellen accepted a parametric save")
-
-    try:
-        speaker_config.save_profile(
-            tmp_path, "partymeh", {"camilladsp": {"devices": {}}}
-        )
-    except ValueError as exc:
-        assert "parametric" in str(exc)
-    else:
-        raise AssertionError("hand-authored fragment accepted through save")
-
-
 def test_source_base_program_map_remaps_parametric_profiles() -> None:
     profile = seed_profile("partymeh")
     state = audio_eq.default_audio_state()

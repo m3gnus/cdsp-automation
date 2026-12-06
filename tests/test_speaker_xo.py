@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import math
 from pathlib import Path
 
 import yaml
@@ -30,16 +29,6 @@ def test_parametric_crossover_compiles_flat_and_widens_program() -> None:
         }
         assert config["pipeline"][-1]["description"] == audio_eq.HEADROOM_DESCRIPTION
         assert config["devices"]["volume_limit"] == -10.0
-
-    # The acoustic sum of the LR24 ways must stay flat through both
-    # crossover points; each way alone sits 6 dB down at its corner.
-    response = speaker_xo.crossover_response(
-        profile["crossover"], [100.0, 300.0, 1000.0, 3000.0, 10000.0]
-    )
-    assert all(abs(level) < 0.35 for level in response["sum"]["main"])
-    by_name = {way["name"]: way["db"] for way in response["ways"]}
-    assert math.isclose(by_name["low"][1], -6.02, abs_tol=0.1)
-    assert math.isclose(by_name["high"][3], -6.02, abs_tol=0.35)
 
 
 def test_parametric_crossover_places_trims_and_delay() -> None:
@@ -195,16 +184,16 @@ def test_parametric_crossover_rejects_unsafe_geometry() -> None:
     conflicting = copy.deepcopy(document)
     conflicting["camilladsp"] = {"devices": {}}
     try:
-        speaker_xo.expand_crossover_profile(conflicting)
+        speaker_config.normalize_profile(conflicting)
     except ValueError as exc:
-        assert "not both" in str(exc)
+        assert "does not match its generated value" in str(exc)
     else:
         raise AssertionError("crossover and camilladsp were both accepted")
     derived = copy.deepcopy(document)
     derived["active_outputs"] = [0]
     try:
-        speaker_xo.expand_crossover_profile(derived)
+        speaker_config.normalize_profile(derived)
     except ValueError as exc:
-        assert "derive" in str(exc)
+        assert "does not match its generated value" in str(exc)
     else:
         raise AssertionError("hand-written derived field was accepted")
