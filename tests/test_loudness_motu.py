@@ -96,7 +96,7 @@ def test_the_overlay_is_reapplied_when_the_motu_moves(tmp_path: Path) -> None:
     motu = SimpleNamespace(ws=object(), trim=0)
     with (
         patch.object(switcher, "_motu", motu),
-        patch.object(switcher, "iso226_capability_available", return_value=True),
+        patch.object(switcher, "iso226_capability", return_value=({"engine": "Iso226"}, True)),
         patch.object(switcher, "_submit_audio_overlay", side_effect=lambda _c, u: submitted.append(u)),
         patch.object(switcher, "_write_audio_eq_status"),
         contextlib.redirect_stdout(io.StringIO()),

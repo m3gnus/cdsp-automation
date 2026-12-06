@@ -24,14 +24,24 @@ from camilladsp import CamillaClient
 import motu_volume
 import remote_keymap
 from audio_eq import read_audio_state, reset_tone_bands, update_tone_band
+from cdsp_common import (
+    SOURCES,
+    read_env_file,
+    read_source_override,
+    write_source_override,
+)
 from settings import (
     AUDIO_CONTROL_LOCK_PATH,
     AUDIO_EQ_PATH,
     CDSP_HOST,
     CDSP_PORT,
+    CONFIG_DIR,
     ENV_FILE,
     REMOTE_KEYMAP_PATH,
+    SOURCE_BASE_DIR,
+    SOURCE_OVERRIDE_PATH,
     SPEAKER_AUDIO_DIR,
+    SPEAKER_PROFILE_DIR,
     SPEAKER_SELECTION_PATH,
     SPEAKER_STATUS_PATH,
 )
@@ -311,22 +321,33 @@ def reset_tone() -> None:
         print(f"Error resetting tone: {exc}", flush=True)
 
 
+def source_availability() -> dict[str, dict]:
+    """The control UI's rule for which sources the selected speaker can play."""
+    # Imported here: it pulls in PyYAML and the profile compiler, which only
+    # the source actions need.
+    import speaker_config
+
+    selection = read_speaker_selection(
+        SPEAKER_SELECTION_PATH, allowed_ids=BUILTIN_SPEAKERS
+    )
+    return speaker_config.source_availability(
+        selection["selected"],
+        config_dir=CONFIG_DIR,
+        source_base_dir=SOURCE_BASE_DIR,
+        profile_dir=SPEAKER_PROFILE_DIR,
+    )
+
+
 def available_sources() -> list[str]:
     """Sources the selected speaker can play, in the switcher's order."""
-    # The control UI owns this rule (speaker profiles, operator configs); one
-    # copy of it keeps the remote and the page offering the same sources.
-    import web_ui
-
-    availability = web_ui.source_availability()
-    return [name for name in remote_keymap.SOURCES if availability.get(name, {}).get("exists")]
+    availability = source_availability()
+    return [name for name in SOURCES if availability.get(name, {}).get("exists")]
 
 
 def select_source(source: str) -> None:
     """Pin ``source`` (or "auto") as the switcher's manual override."""
     try:
-        import web_ui
-
-        web_ui.write_source_override(source)
+        write_source_override(SOURCE_OVERRIDE_PATH, source, source_availability)
         print(f"Source: {source}", flush=True)
     except Exception as exc:
         print(f"Error selecting source {source}: {exc}", flush=True)
@@ -335,10 +356,8 @@ def select_source(source: str) -> None:
 def next_source() -> None:
     """Step the override: auto -> each available source -> auto."""
     try:
-        import web_ui
-
         order = ["auto", *available_sources()]
-        current = web_ui.read_source_override() or "auto"
+        current = read_source_override(SOURCE_OVERRIDE_PATH) or "auto"
         position = order.index(current) if current in order else 0
         select_source(order[(position + 1) % len(order)])
     except Exception as exc:
@@ -525,7 +544,7 @@ def run_action(action: str) -> None:
         "motu_volume_up": lambda: adjust_motu_volume(keymap.motu_step_db),
         "motu_volume_down": lambda: adjust_motu_volume(-keymap.motu_step_db),
     }
-    for name in remote_keymap.SOURCES:
+    for name in SOURCES:
         handlers[f"source_{name}"] = lambda name=name: select_source(name)
     handler = handlers.get(action)
     if handler is None:
@@ -571,14 +590,9 @@ def env_file_value(key: str) -> str | None:
     it in a shell is not an option.
     """
     try:
-        lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
+        return read_env_file(ENV_FILE).get(key)
     except OSError:
         return None
-    for line in lines:
-        name, separator, value = line.partition("=")
-        if separator and name.strip() == key:
-            return value.strip()
-    return None
 
 
 def learn_keys() -> int:

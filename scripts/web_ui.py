@@ -27,8 +27,17 @@ from typing import Any, Iterator
 
 import yaml
 
+import cdsp_common
 import motu_volume
 import source_volume
+import speaker_config
+from cdsp_common import (
+    atomic_write_json,
+    iso226_capability,
+    read_env_file,
+    read_json_dict,
+    read_source_override,
+)
 from settings import (
     AIRPLAY_VOLUME_STATUS_PATH,
     AUDIO_CONTROL_LOCK_PATH,
@@ -50,7 +59,6 @@ from settings import (
     SPEAKER_STATUS_PATH,
 )
 from audio_eq import (
-    atomic_write_json,
     audio_state_lock,
     default_audio_state,
     normalize_audio_state,
@@ -2116,17 +2124,10 @@ def run_checked(command: list[str], timeout: float = 10.0) -> str:
 
 
 def parse_env(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
     try:
-        lines = path.read_text().splitlines()
+        return read_env_file(path)
     except OSError:
-        return values
-    for line in lines:
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+        return {}
 
 
 SHOW_PROPERTIES = (
@@ -2414,7 +2415,7 @@ def live_snapshot() -> dict[str, Any]:
         snapshot = {
             "camilla": camilla,
             "source": {
-                "mode": read_source_override() or "auto",
+                "mode": read_source_override(SOURCE_OVERRIDE_PATH) or "auto",
                 "current": _live_source(camilla.get("config_file")),
             },
             "motu": motu_volume.read_status(),
@@ -2601,57 +2602,10 @@ def remote_status(services: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def read_source_override() -> str | None:
-    source = _read_runtime_value(SOURCE_OVERRIDE_PATH)
-    return source if source and source != "auto" else None
-
-
-def _write_runtime_value(path: Path, value: str) -> None:
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            delete=False,
-        ) as handle:
-            handle.write(value)
-            handle.flush()
-            os.fsync(handle.fileno())
-            os.fchmod(handle.fileno(), 0o644)
-            temporary = Path(handle.name)
-        temporary.replace(path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def _read_runtime_value(path: Path) -> str:
-    try:
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
-        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-            return handle.read().strip().lower()
-    except OSError:
-        return ""
-
-
 def write_source_override(source: str) -> None:
-    if source == "auto":
-        SOURCE_OVERRIDE_PATH.unlink(missing_ok=True)
-        return
-
-    if source not in SOURCE_CHOICES:
-        raise ValueError("source not allowed")
-    availability = source_availability()
-    entry = availability.get(source, {})
-    if not entry.get("exists"):
-        raise FileNotFoundError(str(entry.get("path") or source))
-
-    SOURCE_OVERRIDE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _write_runtime_value(SOURCE_OVERRIDE_PATH, source + "\n")
+    cdsp_common.write_source_override(
+        SOURCE_OVERRIDE_PATH, source, source_availability
+    )
 
 
 def current_speaker_selection() -> dict[str, Any]:
@@ -2665,44 +2619,18 @@ def installed_profile_catalog() -> dict[str, dict[str, Any]]:
 
 
 def source_availability() -> dict[str, dict[str, Any]]:
-    selected = current_speaker_selection()["selected"]
-    if selected == DEFAULT_SPEAKER_ID:
-        return {
-            key: {
-                "label": label,
-                "path": str(CDSP_CONFIG_DIR / f"{key}.yml"),
-                "exists": (CDSP_CONFIG_DIR / f"{key}.yml").is_file(),
-            }
-            for key, label in SOURCE_CHOICES.items()
-        }
-    profile = installed_profile_catalog().get(selected, {})
-    supported = set(profile.get("supported_sources") or [])
-    profile_ready = bool(profile.get("available"))
-    operator_configs = operator_configs_for_speaker(selected)
-    paths = {
-        source: (
-            CDSP_CONFIG_DIR / operator_configs[source]
-            if source in operator_configs
-            else SOURCE_BASE_DIR / f"{source}.yml"
-        )
-        for source in SOURCE_CHOICES
-    }
-    return {
-        key: {
-            "label": label,
-            "path": str(paths[key]),
-            "exists": bool(
-                profile_ready
-                and key in supported
-                and paths[key].is_file()
-            ),
-        }
-        for key, label in SOURCE_CHOICES.items()
-    }
+    found = speaker_config.source_availability(
+        current_speaker_selection()["selected"],
+        config_dir=CDSP_CONFIG_DIR,
+        source_base_dir=SOURCE_BASE_DIR,
+        profile_dir=SPEAKER_PROFILE_DIR,
+        default_speaker_id=DEFAULT_SPEAKER_ID,
+    )
+    return {key: {"label": label, **found[key]} for key, label in SOURCE_CHOICES.items()}
 
 
 def source_status(camilla: dict[str, Any]) -> dict[str, Any]:
-    override = read_source_override()
+    override = read_source_override(SOURCE_OVERRIDE_PATH)
     config_file = camilla.get("config_file")
     current = None
     if isinstance(config_file, str):
@@ -2721,7 +2649,7 @@ def source_volume_payload() -> dict[str, Any]:
     """What the per-source volume memory holds for the selected speaker."""
     speaker = current_speaker_selection()["selected"]
     remembered = source_volume.read_state()["speakers"].get(speaker, {})
-    status = _read_json_object(SPEAKER_STATUS_PATH)
+    status = read_json_dict(SPEAKER_STATUS_PATH) or {}
     live = status.get("source") if status.get("applied") == speaker else None
     return {
         "enabled": source_volume.enabled(),
@@ -2792,23 +2720,9 @@ def _backup_file(
         pass
 
 
-def iso226_capability() -> tuple[dict[str, Any], bool]:
-    """The ISO 226 engine installer's receipt, and whether it names the engine."""
-    capability = _read_json_object(ISO226_CAPABILITY_PATH)
-    return capability, capability.get("engine") == "Iso226"
-
-
-def _read_json_object(path: Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
 def speaker_payload() -> dict[str, Any]:
     selection = current_speaker_selection()
-    status = _read_json_object(SPEAKER_STATUS_PATH)
+    status = read_json_dict(SPEAKER_STATUS_PATH) or {}
     return {
         "selection": selection,
         "catalog": installed_profile_catalog(),
@@ -2983,7 +2897,7 @@ def audio_eq_payload() -> dict[str, Any]:
     except ValueError as exc:
         state = default_audio_state()
         state_error = str(exc)
-    status = _read_json_object(AUDIO_EQ_STATUS_PATH)
+    status = read_json_dict(AUDIO_EQ_STATUS_PATH) or {}
     if state_error:
         status = {**status, "applied": False, "error": state_error}
     try:
@@ -3030,7 +2944,7 @@ def audio_eq_payload() -> dict[str, Any]:
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         bridge_status, live = {}, False
-    capability, available = iso226_capability()
+    capability, available = iso226_capability(ISO226_CAPABILITY_PATH)
     return {
         "state": state,
         "status": status,
@@ -3054,7 +2968,7 @@ def write_audio_eq_state(raw: Any, *, expected_speaker: str | None = None) -> di
         raise ValueError("state must be an object")
     loudness = raw.get("loudness", {})
     if isinstance(loudness, dict) and loudness.get("enabled"):
-        _capability, available = iso226_capability()
+        _capability, available = iso226_capability(ISO226_CAPABILITY_PATH)
         if not available:
             raise ValueError(
                 "install and verify the custom ISO 226 CamillaDSP engine first"

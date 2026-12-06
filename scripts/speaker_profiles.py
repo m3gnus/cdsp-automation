@@ -13,13 +13,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import settings
-from audio_eq import (
-    atomic_write_json,
-    audio_state_lock,
-    default_audio_state,
-    exclusive_file_lock,
-    read_audio_state,
-)
+from audio_eq import audio_state_lock, default_audio_state, read_audio_state
+from cdsp_common import SOURCES, atomic_write_json, exclusive_file_lock, read_json_dict
 
 
 SELECTION_VERSION = 1
@@ -46,7 +41,6 @@ OPERATOR_CONFIG_SPEAKERS: dict[str, dict[str, str]] = {
         "analog": "partymeh-analog.yml",
     },
 }
-OPERATOR_CONFIG_SOURCES = {"streamer", "gadget", "toslink", "analog"}
 BUILTIN_SPEAKERS: dict[str, dict[str, str]] = {
     "kantarellen": {
         "label": "Kantarellen",
@@ -124,7 +118,7 @@ def normalize_speaker_catalog(raw: Any) -> dict[str, Any]:
                     f"speaker {speaker_id!r} operator config source must be a string"
                 )
             source = raw_source.strip().lower()
-            if source not in OPERATOR_CONFIG_SOURCES:
+            if source not in SOURCES:
                 raise ValueError(
                     f"speaker {speaker_id!r} has unsupported operator config "
                     f"source: {source}"
@@ -374,11 +368,8 @@ def read_effective_volume_limit(
     status file, unreadable JSON, ``ok`` not true, a missing or malformed
     ``volume_limit_db`` -- returns ``fallback`` rather than a permissive 0 dB.
     """
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return fallback
-    if not isinstance(raw, dict) or raw.get("ok") is not True:
+    raw = read_json_dict(path)
+    if raw is None or raw.get("ok") is not True:
         return fallback
     limit = normalize_volume_limit(raw.get("volume_limit_db"))
     return fallback if limit is None else limit
@@ -393,11 +384,8 @@ def speaker_switch_failed(path: Path) -> bool:
     or unreadable status is not a recorded failure (setups without speaker
     profiles never write one), so it does not block.
     """
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(raw, dict) and raw.get("ok") is False
+    raw = read_json_dict(path)
+    return raw is not None and raw.get("ok") is False
 
 
 def volume_ceiling(

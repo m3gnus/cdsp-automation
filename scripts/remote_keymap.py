@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SOURCES = ("streamer", "gadget", "toslink", "analog")
+from cdsp_common import SOURCES
 
 ACTIONS = frozenset(
     {

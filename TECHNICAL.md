@@ -13,7 +13,10 @@ unit loads with `EnvironmentFile=`: `CDSP_HOST`, `CDSP_PORT`,
 `REMOTE_VOLUME_MIN`/`MAX`, `AIRPLAY_VOLUME_MIN_DB`/`MAX_DB`,
 `AIRPLAY_INTERRUPTED_LMS_PLAYERS`, `SPOTIFY_ALSA_DEVICE`, `SITE_NAME` and
 `INSTALLATION_UI_HOST`/`PORT`/`TOKEN`/`ALLOWED_HOSTS`. Other keys in the file are ignored.
-The AirPlay callback copy in `/usr/local/libexec` gets `settings.py` beside it.
+Small stdlib-only helpers several scripts share (atomic writes, lock files,
+the source override, env-file and JSON reads) live in `scripts/cdsp_common.py`.
+The AirPlay callback copy in `/usr/local/libexec` gets `settings.py` and
+`cdsp_common.py` beside it.
 
 ## Speaker-profile contract
 

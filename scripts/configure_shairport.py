@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-import os
 import base64
 import re
 import shutil
+import stat
 import sys
-import tempfile
 from pathlib import Path
+
+from cdsp_common import atomic_write_text
 
 
 MARKER_PREFIX = "CDSP"
@@ -260,15 +261,7 @@ def configure(
         return backup
     if not backup.exists():
         shutil.copy2(path, backup)
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-    ) as handle:
-        handle.write(updated)
-        handle.flush()
-        os.fsync(handle.fileno())
-        temporary = Path(handle.name)
-    temporary.chmod(path.stat().st_mode)
-    temporary.replace(path)
+    atomic_write_text(path, updated, stat.S_IMODE(path.stat().st_mode))
     return backup
 
 

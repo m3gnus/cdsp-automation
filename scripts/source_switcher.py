@@ -7,7 +7,6 @@ import contextlib
 import copy
 import glob
 import hashlib
-import json
 import os
 import subprocess
 import time
@@ -25,8 +24,14 @@ from audio_eq import (
     FILTER_PREFIX,
     PIPELINE_DESCRIPTION,
     apply_audio_overlay,
-    atomic_write_json,
     status_payload,
+)
+from cdsp_common import (
+    atomic_write_json,
+    audio_active,
+    iso226_capability,
+    read_json_dict,
+    read_source_override,
 )
 import motu_volume
 import source_volume
@@ -118,7 +123,6 @@ SETTLE_TIME = 2.0
 # the requested file (or an EQ write shows up) or this bounded deadline expires.
 CONFIG_APPLY_TIMEOUT = 10.0
 CONFIG_APPLY_POLL_INTERVAL = 0.25
-AUDIO_THRESHOLD_DB = -80.0
 # Verbose arbitration logging.
 DEBUG_MODE = False
 MOTU_WS_URL = os.environ.get("MOTU_WS_URL", "ws://169.254.51.193:1280")
@@ -187,15 +191,6 @@ CONFIGS = {
     "gadget": GADGET_CFG,
     "analog": ANALOG_CFG,
 }
-
-def iso226_capability_available() -> bool:
-    """Whether the ISO 226 engine installer left its receipt."""
-    try:
-        capability = json.loads(ISO226_CAPABILITY_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(capability, dict) and capability.get("engine") == "Iso226"
-
 
 METER_FRAME_HEADER = bytes.fromhex("17700000")
 # RFC 6455 close frame opcode (websocket.ABNF.OPCODE_CLOSE).
@@ -654,12 +649,7 @@ def require_selected_profile_available(
 
 
 def _write_status_if_changed(path: Path, payload: dict) -> None:
-    try:
-        current = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, ValueError):
-        current = {}
-    if not isinstance(current, dict):
-        current = {}
+    current = read_json_dict(path) or {}
     current.pop("updated_at", None)
     comparable = payload.copy()
     comparable.pop("updated_at", None)
@@ -673,11 +663,8 @@ def _write_speaker_status(payload: dict) -> None:
 
 def _speaker_status_revision() -> int | None:
     """Selection revision of the last successful apply, if recorded."""
-    try:
-        value = json.loads(SPEAKER_STATUS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(value, dict) or value.get("ok") is not True:
+    value = read_json_dict(SPEAKER_STATUS_PATH)
+    if value is None or value.get("ok") is not True:
         return None
     revision = value.get("selection_revision")
     if isinstance(revision, bool) or not isinstance(revision, int):
@@ -940,13 +927,6 @@ def resolve_config_target(
     }
 
 
-def audio_active(levels: object) -> bool:
-    return isinstance(levels, (list, tuple)) and any(
-        isinstance(level, (int, float)) and level > AUDIO_THRESHOLD_DB
-        for level in levels
-    )
-
-
 def validate_configs(selected_speaker: str = DEFAULT_SPEAKER_ID) -> None:
     if selected_speaker != DEFAULT_SPEAKER_ID:
         entry = speaker_catalog().get(selected_speaker, {})
@@ -959,22 +939,6 @@ def validate_configs(selected_speaker: str = DEFAULT_SPEAKER_ID) -> None:
     missing = [path for path in (TOSLINK_CFG, STREAMER_CFG, GADGET_CFG) if not os.path.exists(path)]
     if missing:
         raise FileNotFoundError("Missing CamillaDSP config(s): " + ", ".join(missing))
-
-
-def read_manual_source() -> str | None:
-    try:
-        source = (
-            open(SOURCE_OVERRIDE_PATH, "r", encoding="utf-8").read().strip().lower()
-        )
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        print(f"Could not read source override: {exc}", flush=True)
-        return None
-
-    if not source or source == "auto":
-        return None
-    return source
 
 
 def _write_audio_eq_status(payload: dict) -> None:
@@ -1181,7 +1145,7 @@ def ensure_audio_eq(
             )
             return
     if state["loudness"]["enabled"]:
-        if not iso226_capability_available():
+        if not iso226_capability(ISO226_CAPABILITY_PATH)[1]:
             safe_state = copy.deepcopy(state)
             safe_state["loudness"]["enabled"] = False
             headroom: dict = {}
@@ -2302,7 +2266,7 @@ def main() -> int:
                 except Exception as exc:
                     print(f"MOTU clock correction failed: {exc}", flush=True)
 
-            manual_source = read_manual_source()
+            manual_source = read_source_override(SOURCE_OVERRIDE_PATH)
             if manual_source and manual_source not in CONFIGS:
                 error = f"Unknown manual source override: {manual_source}"
                 if error != last_manual_error:

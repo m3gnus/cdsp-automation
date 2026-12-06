@@ -16,6 +16,7 @@ if "camilladsp" not in sys.modules:
     sys.modules["camilladsp"] = camilladsp
 
 import audio_eq
+import cdsp_common
 import speaker_profiles
 from scripts import source_switcher
 
@@ -46,7 +47,7 @@ def test_speaker_selection_is_revision_safe_and_profile_audio_isolated(
     legacy = tmp_path / "audio-eq.json"
     state = audio_eq.default_audio_state()
     state["bands"][0]["gain"] = 2.5
-    audio_eq.atomic_write_json(legacy, state)
+    cdsp_common.atomic_write_json(legacy, state)
     audio_root = tmp_path / "speaker-audio"
     migrated = speaker_profiles.read_profile_audio_state(
         audio_root, "kantarellen", legacy_path=legacy
@@ -66,7 +67,7 @@ def test_speaker_selection_rejects_unknown_and_future_schema(tmp_path: Path) -> 
         ({"version": 1, "revision": 0, "selected": "unknown"}, "unknown"),
         ({"version": 99, "revision": 0, "selected": "kantarellen"}, "version"),
     ):
-        audio_eq.atomic_write_json(path, payload)
+        cdsp_common.atomic_write_json(path, payload)
         try:
             speaker_profiles.read_speaker_selection(path)
         except ValueError as exc:

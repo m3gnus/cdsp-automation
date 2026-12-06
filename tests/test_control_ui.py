@@ -22,6 +22,7 @@ from unittest.mock import patch
 import yaml
 
 import audio_eq
+import cdsp_common
 import speaker_config
 import speaker_profiles
 import web_ui
@@ -146,7 +147,7 @@ def test_web_audio_save_holds_speaker_selection_lock_through_commit(
 ) -> None:
     state_path = tmp_path / "audio-eq.json"
     selection_path = tmp_path / "selection.json"
-    audio_eq.atomic_write_json(state_path, audio_eq.default_audio_state())
+    cdsp_common.atomic_write_json(state_path, audio_eq.default_audio_state())
     selection_locked = False
 
     @contextmanager
@@ -161,7 +162,7 @@ def test_web_audio_save_holds_speaker_selection_lock_through_commit(
 
     def guarded_write(path: Path, payload: dict, mode: int = 0o644) -> None:
         assert selection_locked
-        audio_eq.atomic_write_json(path, payload, mode)
+        cdsp_common.atomic_write_json(path, payload, mode)
 
     with (
         patch.object(web_ui, "AUDIO_EQ_PATH", state_path),
@@ -239,7 +240,7 @@ def test_audio_eq_ui_write_rejects_stale_revision(tmp_path: Path) -> None:
     status_path = tmp_path / "status.json"
     backup_path = tmp_path / "backups"
     initial = audio_eq.default_audio_state()
-    audio_eq.atomic_write_json(state_path, initial)
+    cdsp_common.atomic_write_json(state_path, initial)
     with (
         patch.object(web_ui, "AUDIO_EQ_PATH", state_path),
         patch.object(web_ui, "AUDIO_EQ_STATUS_PATH", status_path),
@@ -260,7 +261,7 @@ def test_audio_eq_ui_write_rejects_stale_revision(tmp_path: Path) -> None:
 def test_audio_eq_ui_write_rejects_non_integer_revision(tmp_path: Path) -> None:
     state_path = tmp_path / "audio-eq.json"
     initial = audio_eq.default_audio_state()
-    audio_eq.atomic_write_json(state_path, initial)
+    cdsp_common.atomic_write_json(state_path, initial)
 
     with (
         patch.object(web_ui, "AUDIO_EQ_PATH", state_path),
@@ -314,7 +315,7 @@ def test_services_render_before_optional_status_panels_with_legacy_js_support() 
 
 def test_iso226_ui_rejects_enable_without_verified_engine(tmp_path: Path) -> None:
     state_path = tmp_path / "audio-eq.json"
-    audio_eq.atomic_write_json(state_path, audio_eq.default_audio_state())
+    cdsp_common.atomic_write_json(state_path, audio_eq.default_audio_state())
     state = audio_eq.default_audio_state()
     state["loudness"]["enabled"] = True
     with (
@@ -330,8 +331,6 @@ def test_iso226_ui_rejects_enable_without_verified_engine(tmp_path: Path) -> Non
 
 
 def test_iso226_receipt_naming_the_engine_is_enough(tmp_path: Path) -> None:
-    from scripts import source_switcher
-
     receipt = tmp_path / "iso226-engine.json"
     for content, available in (
         ('{"engine":"Iso226","upstream_commit":"05e9cfcd"}', True),
@@ -339,14 +338,8 @@ def test_iso226_receipt_naming_the_engine_is_enough(tmp_path: Path) -> None:
         ("not json", False),
     ):
         receipt.write_text(content, encoding="utf-8")
-        with (
-            patch.object(web_ui, "ISO226_CAPABILITY_PATH", receipt),
-            patch.object(source_switcher, "ISO226_CAPABILITY_PATH", receipt),
-        ):
-            assert web_ui.iso226_capability()[1] is available
-            assert source_switcher.iso226_capability_available() is available
-    with patch.object(source_switcher, "ISO226_CAPABILITY_PATH", tmp_path / "gone"):
-        assert source_switcher.iso226_capability_available() is False
+        assert cdsp_common.iso226_capability(receipt)[1] is available
+    assert cdsp_common.iso226_capability(tmp_path / "gone") == ({}, False)
 
 
 def test_simultaneous_audio_posts_cannot_both_overwrite_revision(
@@ -354,7 +347,7 @@ def test_simultaneous_audio_posts_cannot_both_overwrite_revision(
 ) -> None:
     state_path = tmp_path / "audio-eq.json"
     initial = audio_eq.default_audio_state()
-    audio_eq.atomic_write_json(state_path, initial)
+    cdsp_common.atomic_write_json(state_path, initial)
 
     def save(gain: float) -> str:
         candidate = audio_eq.default_audio_state()
@@ -534,7 +527,7 @@ def test_operator_profile_availability_uses_operator_configs(
             "current_speaker_selection",
             return_value={"selected": "vintage"},
         ),
-        patch.object(web_ui, "installed_profile_catalog", return_value=catalog),
+        patch.object(speaker_config, "profile_catalog", return_value=catalog),
     ):
         availability = web_ui.source_availability()
         assert availability["streamer"] == {
@@ -578,7 +571,7 @@ def test_source_override_is_written_validated_and_cleared_by_auto(
     ):
         web_ui.write_source_override("streamer")
         assert override.read_text().strip() == "streamer"
-        assert web_ui.read_source_override() == "streamer"
+        assert web_ui.read_source_override(override) == "streamer"
 
         # gadget.yml was never created, so pinning it would strand the switcher.
         for rejected, expected in (
@@ -595,7 +588,7 @@ def test_source_override_is_written_validated_and_cleared_by_auto(
 
         web_ui.write_source_override("auto")
         assert not override.exists()
-        assert web_ui.read_source_override() is None
+        assert web_ui.read_source_override(override) is None
 
 
 def test_parse_env_reads_settings_and_tolerates_an_unreadable_file(

@@ -179,8 +179,6 @@ def test_run_action_uses_the_map_steps() -> None:
 
 
 def test_next_source_cycles_auto_then_each_available_source() -> None:
-    import web_ui
-
     availability = {
         "streamer": {"exists": True},
         "gadget": {"exists": False},
@@ -195,13 +193,38 @@ def test_next_source_cycles_auto_then_each_available_source() -> None:
         ("gadget", "streamer"),  # an unavailable pin starts the cycle over
     ):
         with (
-            mock.patch.object(web_ui, "source_availability", return_value=availability),
-            mock.patch.object(web_ui, "read_source_override", return_value=current),
-            mock.patch.object(web_ui, "write_source_override", side_effect=chosen.append),
+            mock.patch.object(cdsp_remote, "source_availability", return_value=availability),
+            mock.patch.object(cdsp_remote, "read_source_override", return_value=current),
+            mock.patch.object(
+                cdsp_remote,
+                "write_source_override",
+                side_effect=lambda _path, source, _availability: chosen.append(source),
+            ),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             cdsp_remote.next_source()
         assert chosen[-1] == expected
+
+
+def test_select_source_pins_only_a_source_with_a_config(tmp_path: Path) -> None:
+    """The remote applies the control UI's rule without importing web_ui."""
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "toslink.yml").write_text("devices: {}\n")
+    override = tmp_path / "run" / "manual_source"
+    with (
+        mock.patch.object(cdsp_remote, "CONFIG_DIR", configs),
+        mock.patch.object(cdsp_remote, "SOURCE_OVERRIDE_PATH", override),
+        mock.patch.object(cdsp_remote, "SPEAKER_SELECTION_PATH", tmp_path / "none.json"),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        assert cdsp_remote.available_sources() == ["toslink"]
+        cdsp_remote.select_source("streamer")
+        assert not override.exists()
+        cdsp_remote.next_source()
+        assert override.read_text() == "toslink\n"
+        cdsp_remote.next_source()
+        assert not override.exists()
 
 
 def test_amps_off_signals_the_trigger_without_sudo() -> None:

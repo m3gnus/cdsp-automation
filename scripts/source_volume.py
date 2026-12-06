@@ -20,13 +20,13 @@ the file's lock.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 from pathlib import Path
 from typing import Any
 
-from audio_eq import atomic_write_json, audio_state_lock
+from audio_eq import audio_state_lock
+from cdsp_common import atomic_write_json, read_json_dict
 import settings
 
 
@@ -92,11 +92,7 @@ def normalize_state(raw: Any) -> dict[str, Any]:
 
 
 def read_state(path: Path | None = None) -> dict[str, Any]:
-    try:
-        raw = json.loads(Path(path or STATE_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raw = None
-    return normalize_state(raw)
+    return normalize_state(read_json_dict(Path(path or STATE_PATH)))
 
 
 def remembered(
