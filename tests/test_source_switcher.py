@@ -31,8 +31,6 @@ from scripts import source_switcher
 from profile_fixtures import capture_base, partymeh_document
 
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-
 # The reliability tests adopted from the installation archive address the
 # daemon as "switcher"; both names refer to the same flat scripts module.
 switcher = source_switcher
@@ -285,6 +283,37 @@ class StagedSwitcherGeneral:
     def state(self) -> str:
         stage = self.stages[min(self.reloads, len(self.stages)) - 1]
         return stage.pop(0) if len(stage) > 1 else stage[0]
+
+
+def managed_switch(
+    tmp_path: Path,
+    general: object,
+    *,
+    volume: FakeSwitcherVolume | None = None,
+    source: str = "streamer",
+    **target_fields: object,
+) -> tuple[SimpleNamespace, dict, Path, Path]:
+    """A client on a plain ``source`` config, and a partymeh target to switch to.
+
+    Returns (client, target, previous config, target config).
+    """
+    previous = tmp_path / f"{source}.yml"
+    target_path = tmp_path / f"{source}--partymeh.yml"
+    previous.write_text("devices: {}\n")
+    target_path.write_text("devices: {}\n")
+    client = SimpleNamespace(
+        config=FakeSwitcherConfig(str(previous)),
+        volume=volume or FakeSwitcherVolume(),
+        general=general,
+    )
+    target = {
+        "speaker": "partymeh",
+        "source": source,
+        "digest": switcher.config_digest({"devices": {}}),
+        "max_volume_db": -6,
+        **target_fields,
+    }
+    return client, target, previous, target_path
 
 
 def test_managed_config_identity_rejects_filename_spoofing(tmp_path: Path) -> None:
@@ -663,7 +692,7 @@ def test_periodic_eq_reconcile_locks_and_rechecks_speaker_selection(
         assert held == ["audio", "selection"]
         return {"selected": "partymeh", "revision": 4}
 
-    def ensure(_client: object, *, speaker_id: str) -> None:
+    def ensure(_client: object, *, speaker_id: str, profile: object) -> None:
         assert held == ["audio", "selection"]
         assert speaker_id == "partymeh"
 
@@ -705,21 +734,9 @@ def test_periodic_eq_reconcile_skips_a_newly_selected_speaker() -> None:
 def test_speaker_config_switch_is_muted_validated_and_volume_clamped(
     tmp_path: Path,
 ) -> None:
-    previous = tmp_path / "toslink.yml"
-    target_path = tmp_path / "toslink--partymeh.yml"
-    previous.write_text("devices: {}\n")
-    target_path.write_text("devices: {}\n")
-    client = SimpleNamespace(
-        config=FakeSwitcherConfig(str(previous)),
-        volume=FakeSwitcherVolume(),
-        general=FakeSwitcherGeneral(["ProcessingState.RUNNING"]),
+    client, target, _previous, target_path = managed_switch(
+        tmp_path, FakeSwitcherGeneral(["ProcessingState.RUNNING"]), source="toslink"
     )
-    target = {
-        "speaker": "partymeh",
-        "source": "toslink",
-        "digest": switcher.config_digest({"devices": {}}),
-        "max_volume_db": -6,
-    }
     statuses: list[dict] = []
     with (
         patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
@@ -729,7 +746,9 @@ def test_speaker_config_switch_is_muted_validated_and_volume_clamped(
         patch.object(switcher.time, "sleep"),
     ):
         switcher.apply_config(client, str(target_path), target=target)
-    validate.assert_called_once_with(target_path)
+    # resolve_config_target already ran camilladsp -c on a profile target;
+    # apply_config re-checks its digest instead of validating it twice.
+    validate.assert_not_called()
     eq.assert_called_once_with(client, speaker_id="partymeh", state=None)
     assert client.config.path == str(target_path)
     assert client.volume.volume == -6
@@ -740,10 +759,6 @@ def test_speaker_config_switch_is_muted_validated_and_volume_clamped(
 
 def _recorded_transition(tmp_path: Path, *, mute: bool, fail: bool = False):
     """Run apply_config, recording the lock and mute state at each reload."""
-    previous = tmp_path / "streamer.yml"
-    target_path = tmp_path / "streamer--partymeh.yml"
-    previous.write_text("devices: {}\n")
-    target_path.write_text("devices: {}\n")
     events: list[tuple[str, bool, bool]] = []
     held: list[bool] = []
 
@@ -755,12 +770,10 @@ def _recorded_transition(tmp_path: Path, *, mute: bool, fail: bool = False):
         finally:
             held.pop()
 
-    client = SimpleNamespace(
-        config=FakeSwitcherConfig(str(previous)),
+    client, target, _previous, target_path = managed_switch(
+        tmp_path,
+        StagedSwitcherGeneral([["stalled"], ["running"]] if fail else [["running"]]),
         volume=FakeSwitcherVolume(mute=mute),
-        general=StagedSwitcherGeneral(
-            [["stalled"], ["running"]] if fail else [["running"]]
-        ),
     )
     reload = client.general.reload
 
@@ -769,12 +782,6 @@ def _recorded_transition(tmp_path: Path, *, mute: bool, fail: bool = False):
         reload()
 
     client.general.reload = recording_reload
-    target = {
-        "speaker": "partymeh",
-        "source": "streamer",
-        "digest": switcher.config_digest({"devices": {}}),
-        "max_volume_db": -6,
-    }
     error: Exception | None = None
     with (
         patch.object(switcher, "audio_control_lock", side_effect=lock),
@@ -873,21 +880,9 @@ def test_volume_writers_block_while_a_transition_holds_the_lock(
 def test_speaker_config_switch_rolls_back_and_latches_mute_on_failure(
     tmp_path: Path,
 ) -> None:
-    previous = tmp_path / "streamer.yml"
-    target_path = tmp_path / "streamer--partymeh.yml"
-    previous.write_text("devices: {}\n")
-    target_path.write_text("devices: {}\n")
-    client = SimpleNamespace(
-        config=FakeSwitcherConfig(str(previous)),
-        volume=FakeSwitcherVolume(),
-        general=StagedSwitcherGeneral([["stalled"], ["ProcessingState.Paused"]]),
+    client, target, previous, target_path = managed_switch(
+        tmp_path, StagedSwitcherGeneral([["stalled"], ["ProcessingState.Paused"]])
     )
-    target = {
-        "speaker": "partymeh",
-        "source": "streamer",
-        "digest": switcher.config_digest({"devices": {}}),
-        "max_volume_db": -6,
-    }
     statuses: list[dict] = []
     with (
         patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
@@ -910,29 +905,18 @@ def test_speaker_config_switch_rolls_back_and_latches_mute_on_failure(
     assert statuses[-1]["applied"] == speaker_profiles.DEFAULT_SPEAKER_ID
 
 
-def test_speaker_selection_change_during_reload_prevents_unmute(
+def test_speaker_selection_change_before_the_lock_prevents_the_reload(
     tmp_path: Path,
 ) -> None:
-    previous = tmp_path / "streamer.yml"
-    target_path = tmp_path / "streamer--partymeh.yml"
-    previous.write_text("devices: {}\n")
-    target_path.write_text("devices: {}\n")
-    client = SimpleNamespace(
-        config=FakeSwitcherConfig(str(previous)),
-        volume=FakeSwitcherVolume(),
-        general=FakeSwitcherGeneral(["running", "running"]),
+    """The selection moved between resolving the target and taking its lock.
+
+    Once taken, the selection lock keeps every writer out until the end of
+    the transition, so this is the one check apply_config needs.
+    """
+    client, target, previous, target_path = managed_switch(
+        tmp_path, FakeSwitcherGeneral(["running"]), selection_revision=4
     )
-    target = {
-        "speaker": "partymeh",
-        "source": "streamer",
-        "digest": switcher.config_digest({"devices": {}}),
-        "max_volume_db": -6,
-        "selection_revision": 4,
-    }
-    selections = [
-        {"selected": "partymeh", "revision": 4},
-        {"selected": "measurement", "revision": 5},
-    ]
+    selections = [{"selected": "measurement", "revision": 5}]
     statuses: list[dict] = []
     with (
         patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
@@ -952,7 +936,8 @@ def test_speaker_selection_change_during_reload_prevents_unmute(
         except RuntimeError as exc:
             assert "selection changed" in str(exc)
         else:
-            raise AssertionError("selection race reached unmute")
+            raise AssertionError("selection race was not refused")
+    assert client.general.reloads == 1  # the rollback only
     assert client.config.path == str(previous)
     assert client.volume.mute is True
     assert statuses[-1]["rollback_ok"] is True
@@ -961,11 +946,6 @@ def test_speaker_selection_change_during_reload_prevents_unmute(
 def test_ambiguous_final_unmute_failure_remutes_before_rollback(
     tmp_path: Path,
 ) -> None:
-    previous = tmp_path / "streamer.yml"
-    target_path = tmp_path / "streamer--partymeh.yml"
-    previous.write_text("devices: {}\n")
-    target_path.write_text("devices: {}\n")
-
     class AmbiguousVolume(FakeSwitcherVolume):
         def __init__(self) -> None:
             super().__init__()
@@ -977,17 +957,9 @@ def test_ambiguous_final_unmute_failure_remutes_before_rollback(
                 self.failed = True
                 raise OSError("mute RPC response lost")
 
-    client = SimpleNamespace(
-        config=FakeSwitcherConfig(str(previous)),
-        volume=AmbiguousVolume(),
-        general=FakeSwitcherGeneral(["running", "running"]),
+    client, target, previous, target_path = managed_switch(
+        tmp_path, FakeSwitcherGeneral(["running", "running"]), volume=AmbiguousVolume()
     )
-    target = {
-        "speaker": "partymeh",
-        "source": "streamer",
-        "digest": switcher.config_digest({"devices": {}}),
-        "max_volume_db": -6,
-    }
     with (
         patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.dict(switcher.CONFIGS, {"streamer": str(previous)}, clear=True),
@@ -1114,7 +1086,7 @@ def run_clocked_switch(
     motu: MotuClockRecorder,
     *,
     source: str = "toslink",
-    owns: str = "true",
+    owns: bool = True,
     fail: bool = False,
 ) -> tuple[SimpleNamespace, Exception | None]:
     """run_verified_switch, to ``source``, with the reload order recorded."""
@@ -1187,44 +1159,10 @@ def test_a_failed_clock_write_leaves_the_transition_to_the_reconciler(
 
 def test_clock_ownership_follows_the_setting(tmp_path: Path) -> None:
     events: list[str] = []
-    run_clocked_switch(tmp_path, MotuClockRecorder("internal", events), owns="false")
+    run_clocked_switch(tmp_path, MotuClockRecorder("internal", events), owns=False)
     assert events == ["reload"]
-    # The historical "auto" (it followed the retired clock unit) means on.
-    events.clear()
-    run_clocked_switch(tmp_path, MotuClockRecorder("internal", events), owns="auto")
-    assert events == ["clock:optical", "reload"]
     # No connection at all (a switcher that never started): nothing to drive.
-    with patch.object(switcher, "_motu", None), patch.object(switcher, "SOURCE_MOTU_CLOCK", "true"):
-        assert not switcher._owns_motu_clock()
-
-
-@pytest.mark.parametrize(
-    ("setting", "owns"),
-    [
-        (True, True),
-        (False, False),
-        (0, False),
-        (1, True),
-        ("true", True),
-        ("auto", True),
-        (" FALSE ", False),
-        ("Off", False),
-        ("no\n", False),
-        ("0", False),
-    ],
-)
-def test_clock_ownership_honours_boolean_and_string_settings(
-    setting: object, owns: bool
-) -> None:
-    motu = MotuClockRecorder("internal", [])
-    with patch.object(switcher, "_motu", motu), patch.object(
-        switcher, "SOURCE_MOTU_CLOCK", setting
-    ):
-        assert switcher._owns_motu_clock() is owns
-    # Without a connection nothing is owned, whatever the setting says.
-    with patch.object(switcher, "_motu", None), patch.object(
-        switcher, "SOURCE_MOTU_CLOCK", setting
-    ):
+    with patch.object(switcher, "_motu", None), patch.object(switcher, "SOURCE_MOTU_CLOCK", True):
         assert not switcher._owns_motu_clock()
 
 
@@ -1476,7 +1414,7 @@ def run_reconciler(
     reconciler = reconciler or switcher.ClockReconciler()
     with (
         patch.object(switcher, "_motu", motu),
-        patch.object(switcher, "SOURCE_MOTU_CLOCK", "true"),
+        patch.object(switcher, "SOURCE_MOTU_CLOCK", True),
         patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "time", FakeClock()),
         contextlib.redirect_stdout(io.StringIO()),
@@ -1557,12 +1495,6 @@ def test_startup_captures_prior_mute_then_mutes_before_validation(
         restore_mute = switcher.mute_for_startup_validation(client)
     assert restore_mute is False
     assert client.volume.mute is True
-
-    source = (REPOSITORY / "scripts" / "source_switcher.py").read_text()
-    loop = source.split("while True:", 1)[1]
-    assert loop.index("mute_for_startup_validation(cdsp)") < loop.index(
-        "validate_configs(selected_speaker)"
-    )
 
 
 def test_apply_config_publishes_selection_revision(tmp_path: Path) -> None:
@@ -2522,6 +2454,86 @@ class SwitcherLoopClock:
         return self.now
 
 
+class SilentMotu:
+    clock = None
+
+    def __init__(self, *_args) -> None:
+        pass
+
+    def read(self) -> dict:
+        return {}
+
+    def serve_volume_request(self) -> None:
+        pass
+
+
+def _stem_identity(current: str | None) -> tuple[str, str] | None:
+    return (Path(current).stem, switcher.DEFAULT_SPEAKER_ID) if current else None
+
+
+def run_main(
+    tmp_path: Path,
+    client_factory: Callable,
+    configs: dict[str, str],
+    apply_config: Callable,
+    clock: SwitcherLoopClock,
+    *,
+    motu: type = SilentMotu,
+    toslink_meters: bool = False,
+    alsa: bool = True,
+    gadget: bool = False,
+    validate_configs: Callable | None = None,
+    extra: tuple = (),
+) -> None:
+    """Drive main() on the default speaker until ``clock`` runs out.
+
+    Hardware, selection, config resolution and apply_config are faked; each
+    config path names its source.  ``extra`` patches are entered last, so
+    they override any of these.
+    """
+    guards = [
+        patch.object(switcher, "CamillaClient", client_factory),
+        patch.object(switcher, "MotuConnection", motu),
+        patch.object(switcher, "_motu", None),
+        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
+        patch.object(switcher, "TOSLINK_MOTU_METERS", toslink_meters),
+        patch.object(switcher, "ANALOG_MOTU_METERS", False),
+        patch.dict(switcher.CONFIGS, configs, clear=True),
+        patch.object(
+            switcher,
+            "validate_configs",
+            side_effect=validate_configs or (lambda *_a: None),
+        ),
+        patch.object(switcher, "require_selected_profile_available"),
+        patch.object(switcher, "ensure_current_speaker_audio_eq"),
+        patch.object(switcher, "read_source_override", return_value=None),
+        patch.object(
+            switcher,
+            "current_speaker_selection",
+            return_value={"selected": switcher.DEFAULT_SPEAKER_ID, "revision": 0},
+        ),
+        patch.object(switcher, "managed_config_identity", side_effect=_stem_identity),
+        patch.object(switcher, "is_alsa_active", return_value=alsa),
+        patch.object(switcher, "is_gadget_available", return_value=gadget),
+        patch.object(
+            switcher,
+            "resolve_config_target",
+            side_effect=lambda source, *_a, **_k: {"path": configs[source]},
+        ),
+        patch.object(switcher, "apply_config", side_effect=apply_config),
+        patch.object(switcher, "time", clock),
+        contextlib.redirect_stdout(io.StringIO()),
+        *extra,
+    ]
+    with contextlib.ExitStack() as stack:
+        for guard in guards:
+            stack.enter_context(guard)
+        try:
+            switcher.main()
+        except LoopStop:
+            pass
+
+
 def test_switcher_loop_stops_reloading_two_ready_but_silent_sources(
     tmp_path: Path,
 ) -> None:
@@ -2551,43 +2563,10 @@ def test_switcher_loop_stops_reloading_two_ready_but_silent_sources(
         applied.append(Path(path).stem)
         config.path = path
 
-    def identity(current: str | None) -> tuple[str, str] | None:
-        if not current:
-            return None
-        return Path(current).stem, switcher.DEFAULT_SPEAKER_ID
-
-    with (
-        patch.object(switcher, "CamillaClient", lambda *_args: client),
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
-        patch.object(switcher, "TOSLINK_MOTU_METERS", False),
-        patch.object(switcher, "ANALOG_MOTU_METERS", False),
-        patch.dict(switcher.CONFIGS, configs, clear=True),
-        patch.object(switcher, "validate_configs"),
-        patch.object(switcher, "require_selected_profile_available"),
-        patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_source_override", return_value=None),
-        patch.object(
-            switcher,
-            "current_speaker_selection",
-            return_value={"selected": switcher.DEFAULT_SPEAKER_ID, "revision": 0},
-        ),
-        patch.object(switcher, "managed_config_identity", side_effect=identity),
-        # Both inputs are wired up and both are dead quiet.
-        patch.object(switcher, "is_alsa_active", return_value=True),
-        patch.object(switcher, "is_gadget_available", return_value=True),
-        patch.object(
-            switcher,
-            "resolve_config_target",
-            side_effect=lambda source, *_a, **_k: {"path": configs[source]},
-        ),
-        patch.object(switcher, "apply_config", side_effect=fake_apply),
-        patch.object(switcher, "time", clock),
-        contextlib.redirect_stdout(io.StringIO()),
-    ):
-        try:
-            switcher.main()
-        except LoopStop:
-            pass
+    # Both inputs are wired up and both are dead quiet.
+    run_main(
+        tmp_path, lambda *_a: client, configs, fake_apply, clock, gadget=True
+    )
 
     # Ten simulated minutes.  The old loop reloaded once per SOURCE_IDLE_TIMEOUT
     # for as long as both stayed ready; this one runs out of reasons.
@@ -2647,49 +2626,15 @@ def test_switcher_loop_leaves_a_stopped_toslink_for_a_ready_streamer(
         applied.append((clock.now, Path(path).stem))
         config.path = path
 
-    def identity(current: str | None) -> tuple[str, str] | None:
-        if not current:
-            return None
-        return Path(current).stem, switcher.DEFAULT_SPEAKER_ID
-
-    # Deep enough that nesting these as a single with-statement trips
-    # CPython's static block limit, so enter them off a stack instead.
-    guards = [
-        patch.object(switcher, "CamillaClient", lambda *_args: client),
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
-        patch.object(switcher, "TOSLINK_MOTU_METERS", True),
-        patch.object(switcher, "ANALOG_MOTU_METERS", False),
-        patch.object(switcher, "MotuConnection", FakeMotu),
-        patch.object(switcher, "_motu", None),
-        patch.dict(switcher.CONFIGS, configs, clear=True),
-        patch.object(switcher, "validate_configs"),
-        patch.object(switcher, "require_selected_profile_available"),
-        patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_source_override", return_value=None),
-        patch.object(
-            switcher,
-            "current_speaker_selection",
-            return_value={"selected": switcher.DEFAULT_SPEAKER_ID, "revision": 0},
-        ),
-        patch.object(switcher, "managed_config_identity", side_effect=identity),
-        patch.object(switcher, "is_alsa_active", return_value=True),
-        patch.object(switcher, "is_gadget_available", return_value=False),
-        patch.object(
-            switcher,
-            "resolve_config_target",
-            side_effect=lambda source, *_a, **_k: {"path": configs[source]},
-        ),
-        patch.object(switcher, "apply_config", side_effect=fake_apply),
-        patch.object(switcher, "time", clock),
-        contextlib.redirect_stdout(io.StringIO()),
-    ]
-    with contextlib.ExitStack() as stack:
-        for guard in guards:
-            stack.enter_context(guard)
-        try:
-            switcher.main()
-        except LoopStop:
-            pass
+    run_main(
+        tmp_path,
+        lambda *_a: client,
+        configs,
+        fake_apply,
+        clock,
+        motu=FakeMotu,
+        toslink_meters=True,
+    )
 
     handovers = [entry for entry in applied if entry[1] == "streamer"]
     assert handovers, applied
@@ -2732,9 +2677,6 @@ def test_switcher_loop_feeds_arbitration_the_measured_interval(
         def serve_volume_request(self) -> None:
             pass
 
-    def fake_apply(_cdsp, *_args, **_kwargs) -> None:
-        pass
-
     elapsed: list[float] = []
     real_arbitrate = switcher.arbitrate
 
@@ -2742,49 +2684,17 @@ def test_switcher_loop_feeds_arbitration_the_measured_interval(
         elapsed.append(kwargs["elapsed"])
         return real_arbitrate(**kwargs)
 
-    guards = [
-        patch.object(switcher, "CamillaClient", lambda *_args: client),
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
-        patch.object(switcher, "TOSLINK_MOTU_METERS", True),
-        patch.object(switcher, "ANALOG_MOTU_METERS", False),
-        patch.object(switcher, "MotuConnection", SlowMotu),
-        patch.object(switcher, "_motu", None),
-        patch.dict(switcher.CONFIGS, {"toslink": str(path)}, clear=True),
-        patch.object(switcher, "validate_configs"),
-        patch.object(switcher, "require_selected_profile_available"),
-        patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_source_override", return_value=None),
-        patch.object(
-            switcher,
-            "current_speaker_selection",
-            return_value={"selected": switcher.DEFAULT_SPEAKER_ID, "revision": 0},
-        ),
-        patch.object(
-            switcher,
-            "managed_config_identity",
-            side_effect=lambda current: (
-                (Path(current).stem, switcher.DEFAULT_SPEAKER_ID) if current else None
-            ),
-        ),
-        patch.object(switcher, "is_alsa_active", return_value=False),
-        patch.object(switcher, "is_gadget_available", return_value=False),
-        patch.object(
-            switcher,
-            "resolve_config_target",
-            side_effect=lambda source, *_a, **_k: {"path": str(path)},
-        ),
-        patch.object(switcher, "apply_config", side_effect=fake_apply),
-        patch.object(switcher, "arbitrate", side_effect=recording_arbitrate),
-        patch.object(switcher, "time", clock),
-        contextlib.redirect_stdout(io.StringIO()),
-    ]
-    with contextlib.ExitStack() as stack:
-        for guard in guards:
-            stack.enter_context(guard)
-        try:
-            switcher.main()
-        except LoopStop:
-            pass
+    run_main(
+        tmp_path,
+        lambda *_a: client,
+        {"toslink": str(path)},
+        lambda *_a, **_k: None,
+        clock,
+        motu=SlowMotu,
+        toslink_meters=True,
+        alsa=False,
+        extra=(patch.object(switcher, "arbitrate", side_effect=recording_arbitrate),),
+    )
 
     assert len(elapsed) >= 3, elapsed
     step = switcher.CHECK_INTERVAL + 2.0
@@ -2830,46 +2740,13 @@ def test_a_boot_that_needed_recovery_restores_the_listeners_mute_state(
         restores.append(kwargs.get("restore_mute"))
         client.volume.set_main_mute(bool(kwargs.get("restore_mute")))
 
-    guards = [
-        patch.object(switcher, "CamillaClient", lambda *_args: client),
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
-        patch.object(switcher, "TOSLINK_MOTU_METERS", False),
-        patch.object(switcher, "ANALOG_MOTU_METERS", False),
-        patch.dict(switcher.CONFIGS, {"streamer": str(path)}, clear=True),
-        patch.object(switcher, "validate_configs"),
-        patch.object(switcher, "require_selected_profile_available"),
-        patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_source_override", return_value=None),
-        patch.object(
-            switcher,
-            "current_speaker_selection",
-            return_value={"selected": switcher.DEFAULT_SPEAKER_ID, "revision": 0},
-        ),
-        patch.object(
-            switcher,
-            "managed_config_identity",
-            side_effect=lambda current: (
-                (Path(current).stem, switcher.DEFAULT_SPEAKER_ID) if current else None
-            ),
-        ),
-        patch.object(switcher, "is_alsa_active", return_value=True),
-        patch.object(switcher, "is_gadget_available", return_value=False),
-        patch.object(
-            switcher,
-            "resolve_config_target",
-            side_effect=lambda source, *_a, **_k: {"path": str(path)},
-        ),
-        patch.object(switcher, "apply_config", side_effect=fake_apply),
-        patch.object(switcher, "time", SwitcherLoopClock(budget=10.0)),
-        contextlib.redirect_stdout(io.StringIO()),
-    ]
-    with contextlib.ExitStack() as stack:
-        for guard in guards:
-            stack.enter_context(guard)
-        try:
-            switcher.main()
-        except LoopStop:
-            pass
+    run_main(
+        tmp_path,
+        lambda *_a: client,
+        {"streamer": str(path)},
+        fake_apply,
+        SwitcherLoopClock(budget=10.0),
+    )
 
     assert reloaded, "recovery never reloaded"
     assert restores and restores[0] is False, restores
@@ -2877,21 +2754,9 @@ def test_a_boot_that_needed_recovery_restores_the_listeners_mute_state(
 
 
 def _transition_fixture(tmp_path: Path, general: object, *, mute: bool = False):
-    previous = tmp_path / "streamer.yml"
-    target_path = tmp_path / "streamer--partymeh.yml"
-    previous.write_text("devices: {}\n")
-    target_path.write_text("devices: {}\n")
-    client = SimpleNamespace(
-        config=FakeSwitcherConfig(str(previous)),
-        volume=FakeSwitcherVolume(mute=mute),
-        general=general,
+    client, target, _previous, target_path = managed_switch(
+        tmp_path, general, volume=FakeSwitcherVolume(mute=mute)
     )
-    target = {
-        "speaker": "partymeh",
-        "source": "streamer",
-        "digest": switcher.config_digest({"devices": {}}),
-        "max_volume_db": -6,
-    }
     guards = [
         patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "validate_config_file"),
@@ -3007,15 +2872,6 @@ def test_failed_speaker_transition_is_held_until_retry_or_new_selection() -> Non
     assert not latch.holds(attempt, 101.0)
 
 
-def test_main_loop_routes_speaker_transitions_through_the_retry_latch() -> None:
-    import inspect
-
-    source = inspect.getsource(switcher.main)
-    assert "failed_transition.holds(transition_key" in source
-    assert "failed_transition.record(transition_key" in source
-    assert "_apply_speaker_transition(" in source
-
-
 class LoopEngine:
     """A CamillaDSP client for main-loop fault tests: one engine per object."""
 
@@ -3058,17 +2914,6 @@ class DeadLoopEngine(LoopEngine):
         return True
 
 
-class SilentMotu:
-    def __init__(self, *_args) -> None:
-        pass
-
-    def read(self) -> dict:
-        return {}
-
-    def serve_volume_request(self) -> None:
-        pass
-
-
 def run_fault_loop(
     tmp_path: Path,
     clients: list[LoopEngine],
@@ -3077,6 +2922,7 @@ def run_fault_loop(
     budget: float = 30.0,
     validate_configs: Callable | None = None,
     on_sleep: Callable[[float], None] | None = None,
+    extra: tuple = (),
 ) -> list[LoopEngine]:
     """Drive main() over ``clients``, one per CamillaClient() call (the last
     one repeats); return the clients main() actually created."""
@@ -3097,51 +2943,15 @@ def run_fault_loop(
             base_sleep(seconds)
 
         clock.sleep = sleep
-    guards = [
-        patch.object(switcher, "CamillaClient", factory),
-        patch.object(switcher, "MotuConnection", SilentMotu),
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
-        patch.object(switcher, "TOSLINK_MOTU_METERS", False),
-        patch.object(switcher, "ANALOG_MOTU_METERS", False),
-        patch.dict(switcher.CONFIGS, {"streamer": str(path)}, clear=True),
-        patch.object(
-            switcher,
-            "validate_configs",
-            side_effect=validate_configs or (lambda *_a: None),
-        ),
-        patch.object(switcher, "require_selected_profile_available"),
-        patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_source_override", return_value=None),
-        patch.object(
-            switcher,
-            "current_speaker_selection",
-            return_value={"selected": switcher.DEFAULT_SPEAKER_ID, "revision": 0},
-        ),
-        patch.object(
-            switcher,
-            "managed_config_identity",
-            side_effect=lambda current: (
-                (Path(current).stem, switcher.DEFAULT_SPEAKER_ID) if current else None
-            ),
-        ),
-        patch.object(switcher, "is_alsa_active", return_value=True),
-        patch.object(switcher, "is_gadget_available", return_value=False),
-        patch.object(
-            switcher,
-            "resolve_config_target",
-            side_effect=lambda *_a, **_k: {"path": str(path)},
-        ),
-        patch.object(switcher, "apply_config", side_effect=apply_config),
-        patch.object(switcher, "time", clock),
-        contextlib.redirect_stdout(io.StringIO()),
-    ]
-    with contextlib.ExitStack() as stack:
-        for guard in guards:
-            stack.enter_context(guard)
-        try:
-            switcher.main()
-        except LoopStop:
-            pass
+    run_main(
+        tmp_path,
+        factory,
+        {"streamer": str(path)},
+        apply_config,
+        clock,
+        validate_configs=validate_configs,
+        extra=extra,
+    )
     return created
 
 
@@ -3321,3 +3131,106 @@ def test_an_engine_still_starting_does_not_leave_the_listener_muted(
     assert len(apply.calls) == 1
     assert apply.calls[0][2] is False
     assert engine.volume.mute is False
+
+
+def test_startup_mutes_before_validating_configs(tmp_path: Path) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    muted_at_validation: list[bool] = []
+    run_fault_loop(
+        tmp_path,
+        [engine],
+        ScriptedApply(),
+        budget=5.0,
+        validate_configs=lambda _speaker: muted_at_validation.append(engine.volume.mute),
+    )
+    assert muted_at_validation and muted_at_validation[0] is True
+
+
+def _partymeh_selected(loads: list | None = None) -> tuple:
+    def load(*_args) -> dict:
+        if loads is not None:
+            loads.append(1)
+        return {"supported_sources": ["streamer"]}
+
+    return (
+        patch.object(
+            switcher,
+            "current_speaker_selection",
+            return_value={"selected": "partymeh", "revision": 1},
+        ),
+        patch.object(switcher, "load_profile", side_effect=load),
+    )
+
+
+def test_a_failed_speaker_switch_is_held_off_until_its_retry_time(
+    tmp_path: Path,
+) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    attempts: list[float] = []
+    now: list[float] = [0.0]
+
+    def failing_switch(*_args, **_kwargs) -> None:
+        attempts.append(now[0])
+        raise RuntimeError("operator config integrity check failed")
+
+    run_fault_loop(
+        tmp_path,
+        [engine],
+        ScriptedApply(),
+        budget=switcher.FAILED_TRANSITION_RETRY_SECONDS + 30.0,
+        on_sleep=lambda at: now.__setitem__(0, at),
+        extra=(
+            *_partymeh_selected(),
+            patch.object(
+                switcher, "_apply_speaker_transition", side_effect=failing_switch
+            ),
+        ),
+    )
+    # Not every pass: once, then again only after the hold expired.
+    assert len(attempts) == 2
+    assert attempts[1] - attempts[0] >= switcher.FAILED_TRANSITION_RETRY_SECONDS
+    assert engine.volume.mute is True
+
+
+def test_idle_passes_reread_profiles_only_when_their_files_change(
+    tmp_path: Path,
+) -> None:
+    engine = LoopEngine(_loop_config(tmp_path), mute=False)
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    profile = profiles / "partymeh.yml"
+    profile.write_text("revision: 1\n")
+    checks: list[int] = []
+    edited: list[bool] = []
+
+    def edit_profile_once(now: float) -> None:
+        if now >= 1015.0 and not edited:
+            edited.append(True)
+            profile.write_text("revision: 2  # edited\n")
+
+    loads: list[int] = []
+    run_fault_loop(
+        tmp_path,
+        [engine],
+        ScriptedApply(),
+        budget=30.0,
+        on_sleep=edit_profile_once,
+        extra=(
+            *_partymeh_selected(loads),
+            patch.object(switcher, "SPEAKER_PROFILE_DIR", profiles),
+            patch.object(switcher, "SOURCE_BASE_DIR", tmp_path / "bases"),
+            patch.object(switcher, "CONFIG_DIR", str(tmp_path / "configs")),
+            patch.object(
+                switcher, "managed_config_identity", return_value=("streamer", "partymeh")
+            ),
+            patch.object(
+                switcher,
+                "require_selected_profile_available",
+                side_effect=lambda *_a, **_k: checks.append(1),
+            ),
+        ),
+    )
+    # About thirty passes: one read at startup, one after the edit.
+    assert edited
+    assert len(checks) == 2
+    assert len(loads) == 2

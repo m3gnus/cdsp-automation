@@ -120,24 +120,29 @@ def decode_main_group(frame: bytes) -> int | None:
     return int.from_bytes(frame[4:6], "big")
 
 
-def encode_main_trim_write(attenuation: int) -> bytes:
-    """The client write frame for kMainTrim, exactly as CueMix 5 builds it.
+def encode_byte_write(param: int, value: int) -> bytes:
+    """A one-byte parameter write frame, exactly as CueMix 5 builds it.
 
     datastore.js ``CreateDeviceMessage``, case kTByte: id (2 bytes), index
     (2), length 1 (2), value (1).
     """
+    return param.to_bytes(2, "big") + bytes([0, 0, 0, 1, value])
+
+
+def encode_main_trim_write(attenuation: int) -> bytes:
+    """The client write frame for kMainTrim."""
     if (
         isinstance(attenuation, bool)
         or not isinstance(attenuation, int)
         or not 0 <= attenuation <= MAIN_TRIM_MAX_ATTENUATION
     ):
         raise ValueError(f"attenuation must be an integer 0-100, not {attenuation!r}")
-    return (
-        MOTU_MAIN_TRIM_PARAM.to_bytes(2, "big")
-        + (0).to_bytes(2, "big")
-        + (1).to_bytes(2, "big")
-        + bytes([attenuation])
-    )
+    return encode_byte_write(MOTU_MAIN_TRIM_PARAM, attenuation)
+
+
+def main_group_ok(group: int) -> bool:
+    """Whether the main volume moves every analog output together."""
+    return (group & REQUIRED_MAIN_GROUP) == REQUIRED_MAIN_GROUP
 
 
 def attenuation_to_db(attenuation: int) -> float:
@@ -226,7 +231,7 @@ def status_payload(
         max_db = None
         config_error = str(exc)
     known = attenuation is not None and group is not None
-    group_ok = known and (group & REQUIRED_MAIN_GROUP) == REQUIRED_MAIN_GROUP
+    group_ok = known and main_group_ok(group)
     reason = config_error or reason
     if known and not group_ok:
         reason = (

@@ -20,12 +20,7 @@ except ImportError:
 
 import camilladsp as _camilladsp
 from camilladsp import CamillaClient
-from audio_eq import (
-    FILTER_PREFIX,
-    PIPELINE_DESCRIPTION,
-    apply_audio_overlay,
-    status_payload,
-)
+from audio_eq import FILTER_PREFIX, apply_audio_overlay, status_payload
 from cdsp_common import (
     atomic_write_json,
     audio_active,
@@ -131,13 +126,12 @@ MOTU_WS_URL = os.environ.get("MOTU_WS_URL", "ws://169.254.51.193:1280")
 SOURCE_MOTU_CLOCK = True
 # MOTU UltraLite mk5 clock source (CueMix 5 dev.js): parameter 11,
 # ``kClockSource``, one byte; ``kClockSources`` Internal=3, S/PDIF=0,
-# Optical=2.  The writes are CueMix 5's own encoding: id 11, index 0,
-# length 1, value.
+# Optical=2.
 MOTU_CLOCK_SOURCE_PARAM = 11
 MOTU_CLOCK_NAMES = {3: "internal", 2: "optical", 0: "spdif"}
 MOTU_CLOCK_WRITES = {
-    "internal": bytes.fromhex("000b0000000103"),
-    "optical": bytes.fromhex("000b0000000102"),
+    "internal": motu_volume.encode_byte_write(MOTU_CLOCK_SOURCE_PARAM, 3),
+    "optical": motu_volume.encode_byte_write(MOTU_CLOCK_SOURCE_PARAM, 2),
 }
 # How long a fresh MOTU connection gets to push its state dump (every
 # parameter, then the first meter frame).
@@ -162,8 +156,6 @@ TOSLINK_ACTIVE_SECONDS = 0.5
 TOSLINK_IDLE_SECONDS = 5.0
 ANALOG_ACTIVE_SECONDS = 5.0
 ANALOG_IDLE_SECONDS = 30.0
-# What to select when every source is idle: keep the last one, or "toslink".
-SOURCE_IDLE_MODE = "keep-last"
 RECOVERY_RETRY_SECONDS = 10.0
 RECOVERY_LOG_SECONDS = 30.0
 
@@ -464,7 +456,7 @@ class MotuConnection:
                 "kind": "unavailable",
                 "error": "the MOTU did not report its main volume",
             }
-        if (group & motu_volume.REQUIRED_MAIN_GROUP) != motu_volume.REQUIRED_MAIN_GROUP:
+        if not motu_volume.main_group_ok(group):
             return {
                 "ok": False,
                 "kind": "refused",
@@ -632,18 +624,8 @@ def require_selected_profile_available(
                 f"{selected_entry.get('reason') or 'unknown reason'}"
             )
             cdsp.volume.set_main_mute(True)
-            _write_speaker_status(
-                {
-                    "selected": selected_speaker,
-                    "applied": current_speaker,
-                    "source": current_source,
-                    "config_path": current_config,
-                    "config_digest": "",
-                    "ok": False,
-                    "rollback_ok": False,
-                    "error": error,
-                    "updated_at": time.time(),
-                }
+            _write_speaker_failure(
+                selected_speaker, current_speaker, current_source, current_config, error
             )
     raise RuntimeError(error)
 
@@ -661,6 +643,35 @@ def _write_speaker_status(payload: dict) -> None:
     _write_status_if_changed(SPEAKER_STATUS_PATH, payload)
 
 
+def _write_speaker_failure(
+    selected: str,
+    applied: str | None,
+    source: str | None,
+    config_path: str | None,
+    error: str,
+    *,
+    rollback_ok: bool = False,
+) -> None:
+    """Publish a failed speaker apply.
+
+    It deliberately carries no ``volume_limit_db``: only a successful apply
+    publishes a ceiling, so every control surface reading this fails closed.
+    """
+    _write_speaker_status(
+        {
+            "selected": selected,
+            "applied": applied,
+            "source": source,
+            "config_path": config_path,
+            "config_digest": "",
+            "ok": False,
+            "rollback_ok": rollback_ok,
+            "error": error,
+            "updated_at": time.time(),
+        }
+    )
+
+
 def _speaker_status_revision() -> int | None:
     """Selection revision of the last successful apply, if recorded."""
     value = read_json_dict(SPEAKER_STATUS_PATH)
@@ -670,6 +681,31 @@ def _speaker_status_revision() -> int | None:
     if isinstance(revision, bool) or not isinstance(revision, int):
         return None
     return revision
+
+
+def _profile_files_stamp() -> tuple:
+    """Path, inode, size and mtime of every file profile availability reads.
+
+    The catalog reads the profiles, the source bases and the operator configs
+    in CONFIG_DIR; any edit, addition or removal there changes the stamp.
+    """
+    stamp = []
+    for directory in (SPEAKER_PROFILE_DIR, SOURCE_BASE_DIR, Path(CONFIG_DIR)):
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as exc:
+            stamp.append((str(directory), type(exc).__name__))
+            continue
+        for entry in entries:
+            try:
+                if entry.is_file():
+                    info = entry.stat()
+                    stamp.append(
+                        (entry.path, info.st_ino, info.st_size, info.st_mtime_ns)
+                    )
+            except OSError as exc:
+                stamp.append((entry.path, type(exc).__name__))
+    return tuple(sorted(stamp))
 
 
 def _file_digest(path: Path) -> str:
@@ -757,10 +793,7 @@ class ConfigRecoveryGuard:
         returns False, which the caller must treat as "do not reload".
         """
         try:
-            with audio_control_lock(AUDIO_CONTROL_LOCK_PATH):
-                cdsp.volume.set_main_mute(True)
-                if not bool(cdsp.volume.main_mute()):
-                    raise RuntimeError("engine did not report mute after the request")
+            latch_fault_mute(cdsp)
         except Exception as exc:
             self._log(f"CamillaDSP recovery could not latch mute: {exc}", now)
             return False
@@ -946,23 +979,6 @@ def _write_audio_eq_status(payload: dict) -> None:
     _write_status_if_changed(Path(AUDIO_EQ_STATUS_PATH), payload)
 
 
-def _comparable_filter(value: object) -> object:
-    """Normalize optional fields CamillaDSP materializes on read-back."""
-    if not isinstance(value, dict):
-        return value
-    result = copy.deepcopy(value)
-    if result.get("description") is None:
-        result.pop("description", None)
-    parameters = result.get("parameters")
-    if isinstance(parameters, dict):
-        # Gain filters read back with these optional fields even when they
-        # were omitted from the submitted config.
-        for key in ("inverted", "mute"):
-            if parameters.get(key) is None:
-                parameters.pop(key, None)
-    return result
-
-
 def _audio_overlay_matches(actual: object, expected: dict) -> bool:
     """True once the engine holds everything an overlay write changed.
 
@@ -971,9 +987,9 @@ def _audio_overlay_matches(actual: object, expected: dict) -> bool:
     pipeline around them.  So the whole filter *set* and the whole pipeline
     must match, not just the owned parts -- otherwise a bypass that never
     applied reads as done because both sides have no owned overlay.  Owned
-    filter bodies compare through ``_comparable_filter``; other filters were
-    copied untouched from the live graph and need only be present.  An absent
-    or empty read-back never matches.
+    filter bodies and the pipeline compare through ``_without_null_fields``;
+    other filters were copied untouched from the live graph and need only be
+    present.  An absent or empty read-back never matches.
     """
     if not isinstance(actual, dict) or not actual:
         return False
@@ -981,17 +997,13 @@ def _audio_overlay_matches(actual: object, expected: dict) -> bool:
     expected_filters = expected.get("filters") or {}
     if set(actual_filters) != set(expected_filters):
         return False
-    expected_owned = {
-        name: _comparable_filter(value)
-        for name, value in expected_filters.items()
-        if name.startswith(FILTER_PREFIX)
-    }
-    actual_owned = {
-        name: _comparable_filter(value)
-        for name, value in actual_filters.items()
-        if name.startswith(FILTER_PREFIX)
-    }
-    if actual_owned != expected_owned:
+
+    def owned(filters: dict) -> object:
+        return _without_null_fields(
+            {name: value for name, value in filters.items() if name.startswith(FILTER_PREFIX)}
+        )
+
+    if owned(actual_filters) != owned(expected_filters):
         return False
     return _without_null_fields(actual.get("pipeline") or []) == _without_null_fields(
         expected.get("pipeline") or []
@@ -1002,10 +1014,9 @@ def _without_null_fields(value: object) -> object:
     """Drop null-valued mapping keys anywhere in a config tree.
 
     CamillaDSP serializes its *parsed* configuration for GetConfig, so every
-    optional field the submitted YAML omitted reads back as null -- not only
-    inside ``filters`` (where ``_comparable_filter`` patched this narrowly)
-    but also for ALSA device options such as ``stop_on_inactive``,
-    ``link_volume_control`` and ``labels``.
+    optional field the submitted YAML omitted reads back as null: a filter's
+    ``description`` and Gain ``inverted``/``mute``, and ALSA device options
+    such as ``stop_on_inactive``, ``link_volume_control`` and ``labels``.
 
     Only the absent/null pairing collapses. A field the submitted config
     actually specifies is still compared strictly against the engine's value,
@@ -1109,12 +1120,14 @@ def ensure_audio_eq(
     *,
     speaker_id: str | None = None,
     state: dict | None = None,
+    profile: dict | None = None,
 ) -> None:
     """Merge the persistent user-EQ overlay into the active config.
 
     The source switcher remains the only writer. This function is idempotent,
     so UI edits converge quickly while steady-state polling performs no DSP or
-    filesystem writes.
+    filesystem writes.  ``profile`` is the speaker's already loaded profile,
+    if the caller has it.
     """
     if speaker_id is None:
         speaker_id = current_speaker_selection()["selected"]
@@ -1123,88 +1136,67 @@ def ensure_audio_eq(
     config = cdsp.config.active()
     if not config:
         return
-    motu_db = motu_loudness_db()
-    if speaker_id != DEFAULT_SPEAKER_ID:
+    if speaker_id != DEFAULT_SPEAKER_ID and profile is None:
         profile = load_profile(SPEAKER_PROFILE_DIR, speaker_id)
-        if profile["bypass_user_eq"]:
-            safe_state = copy.deepcopy(state)
-            safe_state["enabled"] = False
-            safe_state["loudness"]["enabled"] = False
-            safe_state["preamp_db"] = 0.0
-            # A profile that bypasses the user EQ (the Measurement profile)
-            # wants the raw chain: no automatic headroom margin either.
-            safe_state["auto_headroom"] = False
-            updated, preamp = apply_audio_overlay(config, safe_state, motu_db=motu_db)
-            if not _configs_equivalent(config, updated):
-                _submit_audio_overlay(cdsp, updated)
-            _write_audio_eq_status(
-                {
-                    **status_payload(state, applied=True, effective_preamp=preamp),
-                    "speaker": speaker_id,
-                }
-            )
-            return
-    if state["loudness"]["enabled"]:
-        if not iso226_capability(ISO226_CAPABILITY_PATH)[1]:
-            safe_state = copy.deepcopy(state)
-            safe_state["loudness"]["enabled"] = False
-            headroom: dict = {}
-            updated, preamp = apply_audio_overlay(
-                config, safe_state, motu_db=motu_db, report=headroom
-            )
-            if not _configs_equivalent(config, updated):
-                _submit_audio_overlay(cdsp, updated)
-            _write_audio_eq_status(
-                {
-                    **status_payload(
-                        state,
-                        applied=False,
-                        effective_preamp=preamp,
-                        headroom=headroom,
-                        error="ISO 226 engine capability is missing; loudness bypassed",
-                    ),
-                    "speaker": speaker_id,
-                }
-            )
-            return
-    headroom = {}
+    # What goes live may be a safe subset of the listener's state; the status
+    # still reports the listener's own revision.
+    live_state = state
+    headroom: dict | None = {}
+    error = ""
+    if speaker_id != DEFAULT_SPEAKER_ID and profile["bypass_user_eq"]:
+        # A profile that bypasses the user EQ (the Measurement profile) wants
+        # the raw chain: no EQ, loudness, preamp or automatic headroom margin.
+        live_state = copy.deepcopy(state)
+        live_state["enabled"] = False
+        live_state["loudness"]["enabled"] = False
+        live_state["preamp_db"] = 0.0
+        live_state["auto_headroom"] = False
+        headroom = None
+    elif state["loudness"]["enabled"] and not iso226_capability(
+        ISO226_CAPABILITY_PATH
+    )[1]:
+        live_state = copy.deepcopy(state)
+        live_state["loudness"]["enabled"] = False
+        error = "ISO 226 engine capability is missing; loudness bypassed"
     updated, preamp = apply_audio_overlay(
-        config, state, motu_db=motu_db, report=headroom
+        config, live_state, motu_db=motu_loudness_db(), report=headroom
     )
-    changed = not _configs_equivalent(config, updated)
-    if changed:
+    if not _configs_equivalent(config, updated):
         _submit_audio_overlay(cdsp, updated)
-        print(
-            f"Audio EQ revision {state['revision']} applied "
-            f"({len(state['bands'])} bands, preamp {preamp:+.1f}dB)",
-            flush=True,
-        )
+        if live_state is state:
+            print(
+                f"Audio EQ revision {state['revision']} applied "
+                f"({len(state['bands'])} bands, preamp {preamp:+.1f}dB)",
+                flush=True,
+            )
     _write_audio_eq_status(
         {
             **status_payload(
-                state, applied=True, effective_preamp=preamp, headroom=headroom
+                state,
+                applied=not error,
+                effective_preamp=preamp,
+                headroom=headroom,
+                error=error,
             ),
             "speaker": speaker_id,
         }
     )
 
 
-def ensure_current_speaker_audio_eq(cdsp: CamillaClient, current_speaker: str) -> None:
+def ensure_current_speaker_audio_eq(
+    cdsp: CamillaClient, current_speaker: str, profile: dict | None = None
+) -> None:
     """Reconcile EQ only while the selection still matches the live crossover."""
     with audio_control_lock(AUDIO_CONTROL_LOCK_PATH), speaker_selection_lock(
         SPEAKER_SELECTION_PATH
     ):
         if current_speaker_selection()["selected"] != current_speaker:
             return
-        ensure_audio_eq(cdsp, speaker_id=current_speaker)
+        ensure_audio_eq(cdsp, speaker_id=current_speaker, profile=profile)
 
 
 def _owns_motu_clock() -> bool:
-    if _motu is None:
-        return False
-    if isinstance(SOURCE_MOTU_CLOCK, str):
-        return SOURCE_MOTU_CLOCK.strip().lower() not in {"0", "false", "no", "off"}
-    return bool(SOURCE_MOTU_CLOCK)
+    return _motu is not None and bool(SOURCE_MOTU_CLOCK)
 
 
 def _output_drain_times(config: object) -> tuple[float, float]:
@@ -1406,7 +1398,7 @@ class ClockReconciler:
                 cdsp.volume.set_main_mute(previous_mute)
 
 
-def _require_selection_unchanged(target: dict | None, moment: str) -> None:
+def _require_selection_unchanged(target: dict | None) -> None:
     if not target or target.get("selection_revision") is None:
         return
     current_selection = current_speaker_selection()
@@ -1414,7 +1406,7 @@ def _require_selection_unchanged(target: dict | None, moment: str) -> None:
         current_selection["selected"] != target["speaker"]
         or current_selection["revision"] != target["selection_revision"]
     ):
-        raise RuntimeError(f"speaker selection changed {moment}")
+        raise RuntimeError("speaker selection changed before config reload")
 
 
 def _remember_levels(speaker: str, source: str, cdsp_db: float | None) -> None:
@@ -1479,7 +1471,10 @@ def apply_config(
     """
     if not os.path.exists(file_path):
         raise FileNotFoundError(file_path)
-    validate_config_file(Path(file_path))
+    if not target or target.get("legacy", False):
+        # A profile target's file was already checked by resolve_config_target,
+        # and its digest is re-verified under the lock below.
+        validate_config_file(Path(file_path))
     config_name = os.path.basename(file_path)
     print(f">>> Switching to: {config_name}", flush=True)
     previous_path = cdsp.config.file_path()
@@ -1513,12 +1508,13 @@ def apply_config(
                 on_disk = load_yaml_mapping(Path(file_path), label)
                 if config_digest(on_disk) != target["digest"]:
                     raise RuntimeError(f"{label} integrity check failed")
-            _require_selection_unchanged(target, "before config reload")
+            # Every selection writer takes the selection lock, held from here
+            # to the end of the transition, so one check covers all of it.
+            _require_selection_unchanged(target)
             previous_clock = _switch_motu_clock(cdsp, target)
             cdsp.config.set_file_path(file_path)
             cdsp.general.reload()
             _await_reload(cdsp, file_path, settle_time)
-            _require_selection_unchanged(target, "during config transition")
 
             # The MOTU level first: the loudness reference below follows it.
             if (
@@ -1538,7 +1534,6 @@ def apply_config(
                 )
             else:
                 ensure_audio_eq(cdsp)
-            _require_selection_unchanged(target, "before unmute")
             maximum = target_volume_limit(target)
             start_volume = start_levels.get("cdsp_db", previous_volume)
             if start_volume != previous_volume:
@@ -1567,8 +1562,8 @@ def apply_config(
                         "capabilities": target.get("capabilities", {}),
                         "selection_revision": target.get("selection_revision"),
                         # The ceiling every control surface reads back. Only a
-                        # successful apply publishes one; the failure payloads
-                        # below deliberately omit it so readers fail closed.
+                        # successful apply publishes one (see
+                        # _write_speaker_failure), so readers fail closed.
                         "volume_limit_db": maximum,
                         "ok": True,
                         "error": "",
@@ -1618,18 +1613,13 @@ def apply_config(
             except Exception:
                 pass
             if target:
-                _write_speaker_status(
-                    {
-                        "selected": target["speaker"],
-                        "applied": speaker_for_config(previous_path),
-                        "source": source_for_config(previous_path),
-                        "config_path": previous_path,
-                        "config_digest": "",
-                        "ok": False,
-                        "rollback_ok": rollback_ok,
-                        "error": str(exc),
-                        "updated_at": time.time(),
-                    }
+                _write_speaker_failure(
+                    target["speaker"],
+                    speaker_for_config(previous_path),
+                    source_for_config(previous_path),
+                    previous_path,
+                    str(exc),
+                    rollback_ok=rollback_ok,
                 )
             raise
 
@@ -2031,18 +2021,8 @@ def _apply_speaker_transition(
             with audio_control_lock(AUDIO_CONTROL_LOCK_PATH):
                 cdsp.volume.set_main_mute(True)
         finally:
-            _write_speaker_status(
-                {
-                    "selected": selected_speaker,
-                    "applied": current_speaker,
-                    "source": current_source,
-                    "config_path": current_config,
-                    "config_digest": "",
-                    "ok": False,
-                    "rollback_ok": False,
-                    "error": str(exc),
-                    "updated_at": time.time(),
-                }
+            _write_speaker_failure(
+                selected_speaker, current_speaker, current_source, current_config, str(exc)
             )
         raise
     apply_config(
@@ -2093,6 +2073,10 @@ def main() -> int:
     startup_configs_validated = False
     recovery = ConfigRecoveryGuard()
     failed_transition = FailedTransitionLatch()
+    # Selection and profile files the selected profile was last found
+    # available for, and that profile (None for the default speaker).
+    checked_profile_key: tuple | None = None
+    selected_profile: dict | None = None
 
     def applied_ok() -> None:
         nonlocal applied, restore_mute, fault_muted
@@ -2154,14 +2138,24 @@ def main() -> int:
             current_source = current_identity[0] if current_identity else None
             current_speaker = current_identity[1] if current_identity else None
 
-            require_selected_profile_available(
-                cdsp,
-                selected_speaker,
-                selected_revision=selection["revision"],
-                current_speaker=current_speaker,
-                current_source=current_source,
-                current_config=current_config,
-            )
+            # The profile files only need reading again when they, or the
+            # selection, changed; a stat of each is all an idle pass costs.
+            profile_key = (selected_speaker, selection["revision"], _profile_files_stamp())
+            if profile_key != checked_profile_key:
+                require_selected_profile_available(
+                    cdsp,
+                    selected_speaker,
+                    selected_revision=selection["revision"],
+                    current_speaker=current_speaker,
+                    current_source=current_source,
+                    current_config=current_config,
+                )
+                selected_profile = (
+                    None
+                    if selected_speaker == DEFAULT_SPEAKER_ID
+                    else load_profile(SPEAKER_PROFILE_DIR, selected_speaker)
+                )
+                checked_profile_key = profile_key
 
             # A restart — of this switcher or of the engine — re-applies even a
             # matching managed config once, so provenance, Camilla validation,
@@ -2238,7 +2232,9 @@ def main() -> int:
             if now >= next_audio_eq_check and current_speaker == selected_speaker:
                 next_audio_eq_check = now + AUDIO_EQ_REAPPLY_SECONDS
                 try:
-                    ensure_current_speaker_audio_eq(cdsp, current_speaker)
+                    ensure_current_speaker_audio_eq(
+                        cdsp, current_speaker, selected_profile
+                    )
                 except Exception as exc:
                     try:
                         failed_speaker = current_speaker_selection()["selected"]
@@ -2275,14 +2271,9 @@ def main() -> int:
                 time.sleep(CHECK_INTERVAL)
                 continue
 
-            if selected_speaker == DEFAULT_SPEAKER_ID:
-                supported_sources = set(CONFIGS)
-            else:
-                supported_sources = set(
-                    load_profile(SPEAKER_PROFILE_DIR, selected_speaker)[
-                        "supported_sources"
-                    ]
-                )
+            supported_sources = set(
+                CONFIGS if selected_profile is None else selected_profile["supported_sources"]
+            )
             meter_pairs = motu.read()
             motu.serve_volume_request()
             if (
@@ -2336,7 +2327,6 @@ def main() -> int:
                 and analog_active_timer >= ANALOG_ACTIVE_SECONDS
                 and analog_idle_timer < ANALOG_IDLE_SECONDS
             )
-            lower_priority_meter_available = toslink_available or analog_available
             streamer_hw_active = (
                 "streamer" in supported_sources and is_alsa_active("Loopback")
             )
@@ -2391,7 +2381,6 @@ def main() -> int:
                     f"Gadget HW={gadget_hw_available}, "
                     f"TOSLINK meter={toslink_meter_active}/{toslink_active_timer:g}/{toslink_idle_timer:g}, "
                     f"Analog meter={analog_meter_active}/{analog_active_timer:g}/{analog_idle_timer:g}, "
-                    f"Lower-priority meter={lower_priority_meter_available}, "
                     f"Last={last_active_source}, "
                     f"Current={current_source}, "
                     f"Probes=[{probe_debug}], "
@@ -2424,28 +2413,8 @@ def main() -> int:
             last_active_source = decision.last_active
 
             if decision.source is None:
-                # Nothing qualified.  Keep the last config unless the operator
-                # asked for the older always-fall-back-to-TOSLINK behaviour.
-                if SOURCE_IDLE_MODE == "toslink" and "toslink" in supported_sources:
-                    target = resolve_config_target(
-                        "toslink",
-                        selected_speaker,
-                        selection_revision=selection["revision"],
-                    )
-                else:
-                    target = None
-                if target is not None and not same_config(
-                    current_config, target["path"]
-                ):
-                    apply_config(
-                        cdsp,
-                        target["path"],
-                        target=target,
-                        restore_mute=mute_after_apply(),
-                        remember_volumes=remember_volumes(),
-                    )
-                    applied_ok()
-                elif DEBUG_MODE:
+                # Nothing qualified: keep the last config.
+                if DEBUG_MODE:
                     print(
                         f"-> Idle: keeping {os.path.basename(current_config or '')}",
                         flush=True,
