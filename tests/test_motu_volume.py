@@ -8,6 +8,7 @@ tests/fixtures/motu_ultralite_mk5_connect_dump.json. No test talks to a MOTU.
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import json
 import os
@@ -34,12 +35,18 @@ MAIN_GROUP_FRAME = bytes.fromhex("1394000003ff")
 CLOCK_FRAME = bytes.fromhex("000b000003")  # kClockSource = 3, internal
 
 
-def connect_dump() -> list[bytes]:
-    """The frames a real UltraLite mk5 pushed to a fresh WebSocket client."""
+@functools.cache
+def _connect_dump_frames() -> tuple[bytes, ...]:
     document = json.loads(
         (FIXTURES / "motu_ultralite_mk5_connect_dump.json").read_text()
     )
-    return [bytes.fromhex(frame) for frame in document["frames_hex"]]
+    return tuple(bytes.fromhex(frame) for frame in document["frames_hex"])
+
+
+def connect_dump() -> list[bytes]:
+    """The frames a real UltraLite mk5 pushed to a fresh WebSocket client
+    (parsed once; each caller gets its own list)."""
+    return list(_connect_dump_frames())
 
 
 class ReplaySocket:
