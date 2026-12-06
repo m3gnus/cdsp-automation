@@ -16,8 +16,8 @@ from pathlib import Path
 
 CDSP_HOST = os.environ.get("CDSP_HOST", "127.0.0.1")
 CDSP_PORT = int(os.environ.get("CDSP_PORT", "1234"))
-# The control UI runs as root, so it cannot derive this from $HOME: the
-# installer writes it into the env file.  The env file sits beside it.
+# The installer writes this into the env file when it installs elsewhere than
+# ~/camilladsp.  The env file sits beside it.
 CONFIG_DIR = Path(
     os.environ.get("CDSP_CONFIG_DIR")
     or os.path.join(os.path.expanduser("~"), "camilladsp/configs")

@@ -79,7 +79,7 @@ REQUIRED_MAIN_GROUP = 0x03FF
 # ceiling where one is wanted.
 DEFAULT_MAX_DB = 0.0
 
-# Written by the control UI (root), read and removed by the switcher; the
+# Written by the control UI, read and removed by the switcher; the
 # switcher's runtime directory holds both, like its other request and status
 # files.
 REQUEST_PATH = settings.MOTU_VOLUME_REQUEST_PATH

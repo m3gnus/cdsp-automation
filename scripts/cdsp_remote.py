@@ -27,6 +27,7 @@ from cdsp_common import (
     SOURCES,
     read_env_file,
     read_source_override,
+    signal_amps_off,
     write_source_override,
 )
 from settings import (
@@ -365,26 +366,12 @@ def next_source() -> None:
 
 
 def amps_off() -> None:
-    """Drop the trigger relay, as the control UI's button does.
-
-    The trigger runs as this same user, so its SIGUSR1 needs no privilege.
-    """
+    """Drop the trigger relay, as the control UI's button does."""
     try:
-        result = subprocess.run(
-            [SYSTEMCTL_BIN, "show", "-p", "MainPID", "--value", "cdsp-trigger.service"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        pid = int(result.stdout.strip() or "0")
-        if pid <= 0:
-            print("Amps off: cdsp-trigger.service is not running", flush=True)
-            return
-        os.kill(pid, signal.SIGUSR1)
+        signal_amps_off(SYSTEMCTL_BIN)
         print("Amps off (automatic trigger stays enabled)", flush=True)
     except Exception as exc:
-        print(f"Error turning amps off: {exc}", flush=True)
+        print(f"Amps off: {exc}", flush=True)
 
 
 def adjust_motu_volume(change: float) -> None:

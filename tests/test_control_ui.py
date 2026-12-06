@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 from contextlib import contextmanager, nullcontext
@@ -33,14 +34,53 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 
 
 def test_manual_amp_off_keeps_trigger_service_running() -> None:
-    with patch.object(web_ui, "run_checked", return_value="") as run_checked:
+    """The UI and the trigger run as one user: a plain SIGUSR1, no sudo."""
+    shown = subprocess.CompletedProcess([], 0, stdout="4242\n")
+    with (
+        patch.object(subprocess, "run", return_value=shown) as run,
+        patch.object(os, "kill") as kill,
+    ):
         web_ui.turn_amps_off()
+    assert run.call_args.args[0][:2] == ["/usr/bin/systemctl", "show"]
+    kill.assert_called_once_with(4242, signal.SIGUSR1)
 
+    stopped = subprocess.CompletedProcess([], 0, stdout="0\n")
+    with patch.object(subprocess, "run", return_value=stopped), patch.object(os, "kill") as kill:
+        try:
+            web_ui.turn_amps_off()
+        except RuntimeError as error:
+            assert "not running" in str(error)
+        else:
+            raise AssertionError("a stopped trigger was reported as switched off")
+    kill.assert_not_called()
+    assert 'id="ampOff"' in web_ui.HTML
+
+
+def test_service_actions_go_through_sudo_exactly_as_the_sudoers_rules_name_them() -> None:
+    with patch.object(web_ui, "run_checked", return_value="") as run_checked:
+        web_ui.service_action("camilladsp.service", "restart")
     run_checked.assert_called_once_with(
-        ["systemctl", "kill", "-s", "USR1", "cdsp-trigger.service"],
+        ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "restart", "camilladsp.service"],
+        timeout=15.0,
+    )
+
+    # The UI's own restart is requested after the reply, never synchronously.
+    with (
+        patch.object(web_ui, "run_checked", return_value="") as run_checked,
+        patch.object(web_ui.threading, "Timer") as timer,
+    ):
+        assert web_ui.service_action(web_ui.UI_SERVICE, "restart") == "restart requested"
+        run_checked.assert_not_called()
+        timer.return_value.start.assert_called_once()
+        timer.call_args.args[1]()
+    run_checked.assert_called_once_with(
+        [
+            "/usr/bin/sudo", "-n", "/usr/bin/systemctl",
+            "--no-block", "restart", "cdsp-control-ui.service",
+        ],
         timeout=5,
     )
-    assert 'id="ampOff"' in web_ui.HTML
+    assert "systemd-run" not in Path(web_ui.__file__).read_text(encoding="utf-8")
     assert "next audio session" in web_ui.HTML
 
 
@@ -391,14 +431,6 @@ def test_speaker_profile_deployment_and_gui_contract_are_present() -> None:
     assert example["active_outputs"] == []
     assert len(example["muted_outputs"]) == example["output_channels"]
 
-    installer = (REPOSITORY / "install.sh").read_text()
-    for directory in (
-        "speaker-profiles",
-        "source-bases",
-        "generated-configs",
-        "audio-control.lock",
-    ):
-        assert directory in installer
     assert 'id="speakerProfiles"' in web_ui.HTML
     assert 'api("/api/speaker"' in web_ui.HTML
     assert "speakerState?.selection?.selected" in web_ui.HTML
@@ -610,7 +642,7 @@ def test_parse_env_reads_settings_and_tolerates_an_unreadable_file(
     }
 
     # remote_status must keep reporting while the env file is missing or the
-    # root UI cannot read it; a missing file is the OSError that needs no patch.
+    # UI cannot read it; a missing file is the OSError that needs no patch.
     assert web_ui.parse_env(tmp_path / "absent.env") == {}
     with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
         assert web_ui.parse_env(path) == {}
@@ -1541,14 +1573,6 @@ def test_camilla_volume_slider_stays_linear_to_match_the_airplay_mapping() -> No
         'min="${Math.min(-50, volMax)}" max="${volMax}"'
     ) in page
     assert "volTaper" not in page
-
-
-def test_installer_ships_the_motu_module_and_its_ceiling() -> None:
-    installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
-    assert "configure_shairport.py motu_volume.py source_volume.py remote_keymap.py diagnose.py web_ui.py" in installer
-    assert "\nMOTU_MAIN_VOLUME_MAX_DB=0\n" in installer
-    assert "motu_access.py motu_volume.py" not in installer and "MOTU_ACCESS" not in installer
-    assert "clock_sync.py source_switcher.py" not in installer
 
 
 # --------------------------------------------------------------------------

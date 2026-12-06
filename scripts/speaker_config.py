@@ -721,8 +721,7 @@ def write_generated_config(
         if config_digest(existing) != digest:
             raise ValueError(f"generated config integrity mismatch: {path}")
         return path, digest
-    # World-readable like every other config: CamillaDSP runs as the install
-    # user, while the root control UI may be the one that compiled it.
+    # World-readable like every other config, whoever compiled it.
     atomic_write_text(path, yaml.safe_dump(config, sort_keys=False), 0o644)
     return path, digest
 

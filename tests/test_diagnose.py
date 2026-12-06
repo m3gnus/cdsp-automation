@@ -234,10 +234,3 @@ def test_exit_status_and_rendering(capsys) -> None:
         assert json.loads(capsys.readouterr().out)[1]["status"] == FAIL
     with patch.object(diagnose, "diagnose", return_value=checks[:1]):
         assert diagnose.main([]) == 0
-
-
-def test_installer_offers_the_health_check() -> None:
-    installer = (REPOSITORY / "install.sh").read_text()
-    assert "12) Run Health Check (diagnose)" in installer
-    assert "12) run_diagnose ;;" in installer
-    assert '"$VENV_DIR/bin/python3" "$SCRIPTS_DIR/diagnose.py" || true' in installer

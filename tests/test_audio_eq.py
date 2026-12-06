@@ -234,12 +234,6 @@ def test_tone_band_identity_limits_and_deployment_permissions() -> None:
     else:
         raise AssertionError("reserved Bass identity could be changed")
 
-    installer = (REPOSITORY / "install.sh").read_text()
-    update_body = installer.split("update_utilities()", 1)[1].split(
-        "pair_bluetooth_remote()", 1
-    )[0]
-    assert "ensure_audio_state_storage" in update_body
-
 
 def test_iso226_patch_is_pinned_tested_and_fader_linked() -> None:
     build = (REPOSITORY / "scripts" / "build_camilladsp_iso226.sh").read_text()

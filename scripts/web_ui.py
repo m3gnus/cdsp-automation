@@ -168,6 +168,10 @@ PORT = ui_bind_port()
 CDSP_ENV = ENV_FILE
 CDSP_CONFIG_DIR = CONFIG_DIR
 UI_SERVICE = "cdsp-control-ui.service"
+# The UI runs as the install user.  Starting and stopping services goes
+# through sudo with these exact paths, which the installer's sudoers rules name.
+SUDO_BIN = "/usr/bin/sudo"
+SYSTEMCTL_BIN = "/usr/bin/systemctl"
 # The page's fonts, served from the folder the installer puts next to this
 # script.  A fixed list, so a request can never name any other file.
 FONTS_DIR = Path(__file__).resolve().parent / "fonts"
@@ -2997,6 +3001,11 @@ def write_audio_eq_state(raw: Any, *, expected_speaker: str | None = None) -> di
             return clean
 
 
+def privileged_systemctl(*arguments: str, timeout: float = 15.0) -> str:
+    """systemctl through sudo, spelled exactly as the installer's sudoers rules."""
+    return run_checked([SUDO_BIN, "-n", SYSTEMCTL_BIN, *arguments], timeout=timeout)
+
+
 def service_action(service: str, action: str) -> str:
     if service not in SERVICE_CATALOG:
         raise ValueError("service not allowed")
@@ -3005,30 +3014,23 @@ def service_action(service: str, action: str) -> str:
         raise ValueError("action not allowed")
 
     if service == UI_SERVICE and action == "restart":
-        unit = f"cdsp-control-ui-self-restart-{int(time.time())}"
-        return run_checked(
-            [
-                "systemd-run",
-                "--quiet",
-                "--no-block",
-                "--on-active=0.2",
-                f"--unit={unit}",
-                "systemctl",
-                "restart",
-                UI_SERVICE,
-            ],
-            timeout=5,
-        )
+        # The restart stops this very process, so it is requested only once
+        # the reply has gone out.
+        threading.Timer(
+            0.5,
+            lambda: print(
+                privileged_systemctl("--no-block", "restart", UI_SERVICE, timeout=5),
+                flush=True,
+            ),
+        ).start()
+        return "restart requested"
 
-    return run_checked(["systemctl", action, service], timeout=15)
+    return privileged_systemctl(action, service)
 
 
-def turn_amps_off() -> str:
+def turn_amps_off() -> None:
     """Drop the trigger relay while leaving its automatic service running."""
-    return run_checked(
-        ["systemctl", "kill", "-s", "USR1", "cdsp-trigger.service"],
-        timeout=5,
-    )
+    cdsp_common.signal_amps_off(SYSTEMCTL_BIN)
 
 
 class RequestRefused(Exception):
@@ -3447,8 +3449,8 @@ class Handler(BaseHTTPRequestHandler):
                 if source != "auto" and source not in SOURCE_CHOICES:
                     raise ValueError("source not allowed")
                 write_source_override(source)
-                run_checked(
-                    ["systemctl", "start", "cdsp-source-switcher.service"], timeout=5
+                privileged_systemctl(
+                    "start", "cdsp-source-switcher.service", timeout=5
                 )
                 camilla = camilla_status()
                 self.send_json(

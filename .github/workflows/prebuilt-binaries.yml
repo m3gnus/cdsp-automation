@@ -12,6 +12,7 @@ on:
       - librespot-volume-sync/**
       - scripts/build_camilladsp_iso226.sh
       - scripts/build_librespot_volume_sync.sh
+      - scripts/prebuilt_release.sh
       - .github/workflows/prebuilt-binaries.yml
   workflow_dispatch:
 

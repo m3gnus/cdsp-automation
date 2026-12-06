@@ -31,8 +31,8 @@ import settings
 
 
 STATE_VERSION = 1
-# Written by the switcher (install user) and the control UI (root, with the
-# install group); group-writable like the other shared state.
+# Written by the switcher and the control UI; group-writable like the other
+# shared state.
 STATE_FILE_MODE = 0o660
 # The widest band either level can hold.  The ceilings are applied on use.
 CDSP_MIN_DB = -150.0

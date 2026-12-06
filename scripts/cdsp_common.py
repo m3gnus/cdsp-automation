@@ -11,6 +11,8 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import signal
+import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -59,12 +61,8 @@ def atomic_write_json(path: Path, payload: dict[str, Any], mode: int = 0o644) ->
     atomic_write_text(path, json.dumps(payload, indent=2) + "\n", mode)
 
 
-# Lock files are shared between the root control UI and the daemons running as
-# the install user, so every participant must be able to open them O_RDWR.  The
-# install group is common to both (the UI unit sets Group=), which leaves the
-# mode: O_CREAT's mode argument is masked by the creator's umask, and systemd's
-# default 022 would strip group write from a lazily created lock and lock the
-# other uid out for good.
+# Group-writable like the other shared state.  O_CREAT's mode is masked by the
+# creator's umask, hence the fchmod.
 LOCK_FILE_MODE = 0o660
 
 
@@ -165,3 +163,25 @@ def audio_active(levels: object, threshold_db: float = AUDIO_THRESHOLD_DB) -> bo
     return isinstance(levels, (list, tuple)) and any(
         isinstance(level, (int, float)) and level > threshold_db for level in levels
     )
+
+
+# ------------------------------------------------------------------ trigger
+
+
+def signal_amps_off(systemctl: str = "/usr/bin/systemctl") -> None:
+    """Drop the trigger relay, leaving its automatic service running.
+
+    SIGUSR1 to cdsp-trigger's main process.  Every caller runs as the same
+    user as the trigger, so this needs no privilege.
+    """
+    result = subprocess.run(
+        [systemctl, "show", "-p", "MainPID", "--value", "cdsp-trigger.service"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    pid = int(result.stdout.strip() or "0")
+    if pid <= 0:
+        raise RuntimeError("cdsp-trigger.service is not running")
+    os.kill(pid, signal.SIGUSR1)
