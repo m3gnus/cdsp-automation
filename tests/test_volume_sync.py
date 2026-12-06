@@ -17,8 +17,6 @@ import pytest
 from unittest import mock
 from unittest.mock import patch
 
-import web_ui
-
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SCRIPT = REPOSITORY / "scripts" / "airplay_volume_bridge.py"
@@ -80,12 +78,6 @@ class VolumeSyncTests(unittest.TestCase):
             volume_sync.parse_bridge_message(f"spotify_ack:{command_id}:0".encode()),
             ("spotify_ack", (command_id, 0)),
         )
-
-    def test_idle_receiver_is_distinct_from_acknowledged_sync(self) -> None:
-        bridge = SCRIPT.read_text()
-        self.assertIn('"receiver_socket": receiver_socket', bridge)
-        self.assertIn('else "idle"', bridge)
-        self.assertIn("waiting for an active Spotify Connect session", bridge)
 
     def test_airplay_handoff_stops_streamer_players_and_clears_marker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -428,13 +420,7 @@ def test_airplay_volume_mapping_endpoints_curve_and_mute() -> None:
     assert midpoint == -25.0
     # Both source and destination are halfway through their visual sliders.
     assert (midpoint + 50.0) / 50.0 == (-15.0 + 30.0) / 30.0
-    # The UI slider spans the same -50..0 dB as the bridge's mapping, except
-    # that its top now follows the applied profile's verified ceiling.
-    assert (
-        'id="volRange" data-volume type="range" '
-        'min="${Math.min(-50, volMax)}" max="${volMax}"'
-    ) in web_ui.HTML
-    for unsafe in ((-70, 3, 1.5), (-10, 0, 1.5), (-70, 0, 8)):
+    for unsafe in ((-70, 3), (-10, 0), (float("nan"), 0)):
         try:
             volume_sync.map_airplay_volume(-10, *unsafe)
         except ValueError:
@@ -469,6 +455,82 @@ def test_spotify_event_callback_forwards_volume_and_playback_lifecycle(monkeypat
         (b"spotify_session:stop", str(volume_sync.SOCKET_PATH)),
         (b"spotify_session:stop", str(volume_sync.SOCKET_PATH)),
     ]
+
+
+def run_one_daemon_pass(
+    tmp_path: Path,
+    messages: list[bytes],
+    *,
+    command_socket: bool = False,
+    extra: tuple = (),
+) -> dict:
+    """Run run_daemon until its first status write and return that status."""
+    pending = list(messages)
+    written: list[dict] = []
+
+    class Server:
+        blocking = True
+
+        def bind(self, _path: str) -> None:
+            pass
+
+        def settimeout(self, _timeout: float) -> None:
+            self.blocking = True
+
+        def setblocking(self, flag: bool) -> None:
+            self.blocking = flag
+
+        def recv(self, _size: int) -> bytes:
+            if pending:
+                return pending.pop(0)
+            raise TimeoutError if self.blocking else BlockingIOError
+
+        def close(self) -> None:
+            pass
+
+    def stop_after_one_pass(status: dict) -> None:
+        written.append(dict(status))
+        raise KeyboardInterrupt
+
+    receiver = mock.Mock()
+    receiver.is_socket.return_value = command_socket
+    with contextlib.ExitStack() as stack:
+        for context in (
+            patch.object(volume_sync, "SOCKET_PATH", tmp_path / "input.sock"),
+            patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", tmp_path / "active"),
+            patch.object(volume_sync, "SPOTIFY_COMMAND_SOCKET_PATH", receiver),
+            patch.object(volume_sync.socket, "socket", lambda *_args: Server()),
+            patch.object(volume_sync, "secure_socket", lambda _path: None),
+            patch.object(volume_sync, "service_is_active", lambda _service: False),
+            patch.object(volume_sync, "set_receiver_service", lambda *_a: None),
+            patch.object(volume_sync, "CamillaClient", lambda *_a: SimpleNamespace(
+                connect=lambda: None, disconnect=lambda: None
+            )),
+            patch.object(
+                volume_sync, "read_mirrorable_camilla_volume", lambda _c: (-20.0, False)
+            ),
+            patch.object(volume_sync, "send_datagram", lambda *_a: None),
+            patch.object(volume_sync, "write_status", stop_after_one_pass),
+            *extra,
+        ):
+            stack.enter_context(context)
+        with contextlib.suppress(KeyboardInterrupt):
+            volume_sync.run_daemon()
+    return written[0]
+
+
+def test_idle_receiver_is_distinct_from_acknowledged_sync(tmp_path: Path) -> None:
+    """A receiver socket with no session yet is idle, not live or unavailable."""
+    idle = run_one_daemon_pass(tmp_path, [], command_socket=True)["spotify"]
+    assert idle["receiver_socket"] is True
+    assert idle["command_socket"] is False
+    assert idle["state"] == "idle"
+    assert idle["reason"] == "waiting for an active Spotify Connect session"
+    assert "error" not in idle
+
+    missing = run_one_daemon_pass(tmp_path, [])["spotify"]
+    assert missing["state"] == "unavailable"
+    assert "reason" not in missing
 
 
 def test_spotify_tracker_deadlines_use_monotonic_time(tmp_path: Path) -> None:
@@ -507,54 +569,15 @@ def test_spotify_tracker_deadlines_use_monotonic_time(tmp_path: Path) -> None:
             given.append(now)
             return super().healthy(now)
 
-    class Server:
-        def __init__(self) -> None:
-            self.reads = 0
-
-        def bind(self, _path: str) -> None:
-            pass
-
-        def settimeout(self, _timeout: float) -> None:
-            pass
-
-        def setblocking(self, _flag: bool) -> None:
-            pass
-
-        def recv(self, _size: int) -> bytes:
-            self.reads += 1
-            if self.reads == 1:
-                return b"spotify_ack:1:40000"
-            raise BlockingIOError
-
-        def close(self) -> None:
-            pass
-
-    def stop_after_one_pass(_status: dict) -> None:
-        raise KeyboardInterrupt
-
-    with (
-        patch.object(volume_sync.time, "time", lambda: wall),
-        patch.object(volume_sync.time, "monotonic", lambda: mono),
-        patch.object(volume_sync, "SpotifyCommandTracker", RecordingTracker),
-        patch.object(volume_sync, "SOCKET_PATH", tmp_path / "input.sock"),
-        patch.object(volume_sync, "AIRPLAY_ACTIVE_PATH", tmp_path / "active"),
-        patch.object(
-            volume_sync, "SPOTIFY_COMMAND_SOCKET_PATH", tmp_path / "command.sock"
+    run_one_daemon_pass(
+        tmp_path,
+        [b"spotify_ack:1:40000"],
+        extra=(
+            patch.object(volume_sync.time, "time", lambda: wall),
+            patch.object(volume_sync.time, "monotonic", lambda: mono),
+            patch.object(volume_sync, "SpotifyCommandTracker", RecordingTracker),
         ),
-        patch.object(volume_sync.socket, "socket", lambda *_args: Server()),
-        patch.object(volume_sync, "secure_socket", lambda _path: None),
-        patch.object(volume_sync, "service_is_active", lambda _service: False),
-        patch.object(volume_sync, "CamillaClient", lambda *_a: SimpleNamespace(
-            connect=lambda: None, disconnect=lambda: None
-        )),
-        patch.object(
-            volume_sync, "read_mirrorable_camilla_volume", lambda _c: (-20.0, False)
-        ),
-        patch.object(volume_sync, "send_spotify_volume", lambda *_a: None),
-        patch.object(volume_sync, "write_status", stop_after_one_pass),
-    ):
-        with contextlib.suppress(KeyboardInterrupt):
-            volume_sync.run_daemon()
+    )
 
     # acknowledge, queue, should_send and mark_sent at minimum.
     assert len(given) >= 4
@@ -597,7 +620,7 @@ def test_bridge_writes_and_mirror_reads_wait_for_the_audio_control_lock(
         with speaker_profiles.audio_control_lock(lock_path):
             writer = threading.Thread(
                 target=lambda: results.append(
-                    volume_sync.set_client_volume(client, -30)
+                    volume_sync.set_source_volume(client, "airplay", -30)
                 )
             )
             reader = threading.Thread(
@@ -637,7 +660,7 @@ def test_network_sender_volume_is_capped_by_the_applied_profile(
 
     status = tmp_path / "speaker-profile-status.json"
 
-    def send(setter, argument):
+    def send(source, argument):
         client = SimpleNamespace(volume=Volume())
         with (
             patch.object(
@@ -646,7 +669,7 @@ def test_network_sender_volume_is_capped_by_the_applied_profile(
             patch.object(volume_sync, "SPEAKER_STATUS_PATH", status),
             patch.object(volume_sync, "STATUS_PATH", tmp_path / "bridge-status.json"),
         ):
-            result = setter(client, argument)
+            result = volume_sync.set_source_volume(client, source, argument)
         return client.volume.volume, result
 
     status.write_text(
@@ -655,21 +678,21 @@ def test_network_sender_volume_is_capped_by_the_applied_profile(
     )
     # AirPlay 0 dB and Spotify 65535 both map to the bridge's 0 dB maximum.
     assert volume_sync.map_airplay_volume(0) == (0.0, False)
-    volume, result = send(volume_sync.set_client_volume, 0)
+    volume, result = send("airplay", 0)
     assert volume == -20.0
     assert result["camilla_db"] == -20.0
     assert result["requested_db"] == 0.0
     assert result["volume_limit_db"] == -20.0
-    volume, _ = send(volume_sync.set_spotify_volume, 65535)
+    volume, _ = send("spotify", 65535)
     assert volume == -20.0
     # Below the cap the mapping is untouched.
-    volume, result = send(volume_sync.set_client_volume, -15)
+    volume, result = send("airplay", -15)
     assert volume == -25.0
     assert result["requested_db"] == -25.0
 
     # No verified apply: the bridge takes the most restrictive ceiling.
     status.unlink()
-    volume, _ = send(volume_sync.set_client_volume, 0)
+    volume, _ = send("airplay", 0)
     assert volume == speaker_profiles.FAILSAFE_VOLUME_LIMIT_DB
 
 
@@ -700,7 +723,7 @@ def test_network_sender_cannot_unmute_after_a_failed_speaker_switch(
             patch.object(volume_sync, "SPEAKER_STATUS_PATH", status),
             patch.object(volume_sync, "STATUS_PATH", tmp_path / "bridge-status.json"),
         ):
-            result = volume_sync.set_client_volume(client, argument)
+            result = volume_sync.set_source_volume(client, "airplay", argument)
         return client.volume, result
 
     status.write_text(

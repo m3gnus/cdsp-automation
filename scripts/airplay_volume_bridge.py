@@ -40,7 +40,6 @@ from settings import (
 # that same linear range makes the two slider positions track one-to-one.
 VOLUME_MIN_DB = float(os.environ.get("AIRPLAY_VOLUME_MIN_DB", "-50"))
 VOLUME_MAX_DB = float(os.environ.get("AIRPLAY_VOLUME_MAX_DB", "0"))
-VOLUME_CURVE = 1.0
 STATUS_PATH = AIRPLAY_VOLUME_STATUS_PATH
 SOCKET_PATH = AIRPLAY_VOLUME_SOCKET_PATH
 SPOTIFY_COMMAND_SOCKET_PATH = SPOTIFY_VOLUME_COMMAND_SOCKET_PATH
@@ -70,12 +69,9 @@ def map_airplay_volume(
     airplay_db: float,
     minimum_db: float = -50.0,
     maximum_db: float = 0.0,
-    curve: float = 1.0,
 ) -> tuple[float, bool]:
-    """Map AirPlay's -30..0 dB range onto CamillaGUI's -50..0 dB slider."""
-    if not all(
-        math.isfinite(value) for value in (airplay_db, minimum_db, maximum_db, curve)
-    ):
+    """Map AirPlay's -30..0 dB range linearly onto CamillaGUI's -50..0 dB slider."""
+    if not all(math.isfinite(value) for value in (airplay_db, minimum_db, maximum_db)):
         raise ValueError("volume values must be finite")
     if not -120.0 <= minimum_db <= -20.0:
         raise ValueError("minimum volume must be between -120 and -20 dB")
@@ -83,12 +79,10 @@ def map_airplay_volume(
         raise ValueError(
             "maximum volume must be above minimum and no greater than 0 dB"
         )
-    if not 0.2 <= curve <= 4.0:
-        raise ValueError("volume curve must be between 0.2 and 4")
     if airplay_db <= -144.0:
         return minimum_db, True
     position = (max(-30.0, min(0.0, airplay_db)) + 30.0) / 30.0
-    mapped = minimum_db + (maximum_db - minimum_db) * position**curve
+    mapped = minimum_db + (maximum_db - minimum_db) * position
     return round(mapped, 4), False
 
 
@@ -137,9 +131,14 @@ def write_status(payload: dict) -> None:
         pass
 
 
-def set_mapped_volume(
-    client, mapped_db: float, muted: bool, *, source: str, source_volume: float | int
-) -> dict:
+def set_source_volume(client, source: str, source_volume: float | int) -> dict:
+    """Apply an AirPlay (dB) or Spotify (0..65535) sender volume to the master."""
+    if source == "airplay":
+        mapped_db, muted = map_airplay_volume(source_volume, VOLUME_MIN_DB, VOLUME_MAX_DB)
+    elif source == "spotify":
+        mapped_db, muted = map_spotify_volume(source_volume, VOLUME_MIN_DB, VOLUME_MAX_DB)
+    else:
+        raise ValueError(f"unsupported volume source: {source}")
     # Keep the Shairport callback path stdlib-only.  The callback executes the
     # copy in /usr/local/libexec merely to send a datagram; deployment helpers
     # used by the daemon live beside the daemon script and may not be installed
@@ -161,7 +160,7 @@ def set_mapped_volume(
         held_muted = not muted and speaker_switch_failed(SPEAKER_STATUS_PATH)
         muted = muted or held_muted
         client.volume.set_main_mute(muted)
-    result = {
+    return {
         "ok": True,
         "source": source,
         "source_volume": source_volume,
@@ -172,64 +171,18 @@ def set_mapped_volume(
         "held_muted": held_muted,
         "updated_at": time.time(),
     }
-    return result
 
 
-def set_client_volume(client, airplay_db: float, *, persist: bool = True) -> dict:
-    mapped_db, muted = map_airplay_volume(
-        airplay_db, VOLUME_MIN_DB, VOLUME_MAX_DB, VOLUME_CURVE
-    )
-    result = set_mapped_volume(
-        client,
-        mapped_db,
-        muted,
-        source="airplay",
-        source_volume=airplay_db,
-    )
-    result["airplay_db"] = airplay_db
-    if persist:
-        write_status(result)
-    return result
+def send_datagram(message: str, path: Path | None = None) -> None:
+    """One non-blocking local datagram; ``path`` defaults to the daemon's socket.
 
-
-def set_spotify_volume(client, spotify_volume: int, *, persist: bool = True) -> dict:
-    mapped_db, muted = map_spotify_volume(
-        spotify_volume, VOLUME_MIN_DB, VOLUME_MAX_DB
-    )
-    result = set_mapped_volume(
-        client,
-        mapped_db,
-        muted,
-        source="spotify",
-        source_volume=spotify_volume,
-    )
-    result["spotify_volume"] = spotify_volume
-    if persist:
-        write_status(result)
-    return result
-
-
-def apply_volume(airplay_db: float) -> dict:
-    if CamillaClient is None:
-        raise RuntimeError("pycamilladsp is not installed")
-    client = CamillaClient(CDSP_HOST, CDSP_PORT)
-    try:
-        client.connect()
-        return set_client_volume(client, airplay_db)
-    finally:
-        try:
-            client.disconnect()
-        except Exception:
-            pass
-
-
-def send_local_datagram(message: str) -> None:
-    # SOCKET_PATH is read here, not bound as a default, so the three callers
-    # keep resolving it at call time exactly as they did before this helper.
+    SOCKET_PATH is read at call time, not bound as a default, so tests and
+    callers that repoint it are honoured.
+    """
     client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     try:
         client.settimeout(0.1)
-        client.sendto(message.encode("ascii"), str(SOCKET_PATH))
+        client.sendto(message.encode("ascii"), str(path or SOCKET_PATH))
     finally:
         client.close()
 
@@ -237,13 +190,13 @@ def send_local_datagram(message: str) -> None:
 def notify(airplay_db: str) -> None:
     """Send a non-blocking local datagram; safe for Shairport's callback path."""
     float(airplay_db.split(",", 1)[0])
-    send_local_datagram(f"airplay:{airplay_db}")
+    send_datagram(f"airplay:{airplay_db}")
 
 
 def notify_airplay_session(active: bool) -> None:
     """Ask the daemon to hand network playback to or from AirPlay."""
     target = "airplay-active" if active else ""
-    send_local_datagram(f"airplay_session:{'start' if active else 'stop'}")
+    send_datagram(f"airplay_session:{'start' if active else 'stop'}")
     deadline = time.monotonic() + AIRPLAY_HANDOFF_TIMEOUT
     while time.monotonic() < deadline:
         try:
@@ -333,7 +286,7 @@ def notify_spotify(environ: dict[str, str] | None = None) -> None:
         message = "spotify_session:stop"
     else:
         return
-    send_local_datagram(message)
+    send_datagram(message)
 
 
 def service_is_active(service: str) -> bool:
@@ -492,23 +445,6 @@ class PlaybackArbiter:
         return True
 
 
-def send_spotify_volume(command_id: int, volume: int) -> None:
-    """Request a logical Connect volume and identify the eventual ack."""
-    if command_id < 1:
-        raise ValueError("Spotify command id must be positive")
-    if not 0 <= volume <= 65535:
-        raise ValueError("Spotify volume must be between 0 and 65535")
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    try:
-        client.settimeout(0.1)
-        client.sendto(
-            f"{command_id}:{volume}".encode("ascii"),
-            str(SPOTIFY_COMMAND_SOCKET_PATH),
-        )
-    finally:
-        client.close()
-
-
 def read_camilla_volume(client) -> tuple[float, bool]:
     return round(float(client.volume.main_volume()), 4), bool(
         client.volume.main_mute()
@@ -624,7 +560,7 @@ def parse_bridge_message(payload: bytes) -> tuple[str, tuple[int, ...] | str]:
 
 def run_daemon() -> int:
     """Apply source events and mirror external master changes into Spotify."""
-    map_airplay_volume(-30, VOLUME_MIN_DB, VOLUME_MAX_DB, VOLUME_CURVE)
+    map_airplay_volume(-30, VOLUME_MIN_DB, VOLUME_MAX_DB)
     SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
     SOCKET_PATH.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -667,11 +603,11 @@ def run_daemon() -> int:
                         pass
                     finally:
                         server.settimeout(POLL_INTERVAL)
-                volume_payloads = []
+                volume_messages = []
                 for payload in payloads:
                     source, value = parse_bridge_message(payload)
                     if source not in {"airplay_session", "spotify_session"}:
-                        volume_payloads.append(payload)
+                        volume_messages.append((source, value))
                         continue
                     playback_source = (
                         "airplay" if source == "airplay_session" else "spotify"
@@ -689,14 +625,12 @@ def run_daemon() -> int:
                             f"unsupported {playback_source} session event: {value}"
                         )
                     status["playback_owner"] = arbiter.owner
-                payloads = volume_payloads
                 if camilla is None:
                     if CamillaClient is None:
                         raise RuntimeError("pycamilladsp is not installed")
                     camilla = CamillaClient(CDSP_HOST, CDSP_PORT)
                     camilla.connect()
-                for payload in payloads:
-                    source, value = parse_bridge_message(payload)
+                for source, value in volume_messages:
                     tracker_now = time.monotonic()
                     if source == "spotify_ack":
                         command_id, ack_volume = value
@@ -715,29 +649,25 @@ def run_daemon() -> int:
                     if source == "airplay":
                         if arbiter.owner == "spotify":
                             continue
-                        result = set_client_volume(
-                            camilla,
-                            float(str(value).split(",", 1)[0]),
-                            persist=False,
+                        result = set_source_volume(
+                            camilla, source, float(str(value).split(",", 1)[0])
                         )
                         status["airplay"]["last_source_volume_db"] = result[
-                            "airplay_db"
+                            "source_volume"
                         ]
                     elif source == "spotify":
                         if arbiter.owner == "airplay":
                             continue
-                        result = set_spotify_volume(
-                            camilla, int(str(value)), persist=False
-                        )
+                        result = set_source_volume(camilla, source, int(str(value)))
                         status["spotify"]["last_source_volume"] = result[
-                            "spotify_volume"
+                            "source_volume"
                         ]
                     else:
                         raise ValueError(f"unsupported volume source: {source}")
                     status.update(result)
                     last_camilla = (result["camilla_db"], result["muted"])
                     spotify_volume = (
-                        int(result["spotify_volume"])
+                        int(result["source_volume"])
                         if source == "spotify"
                         else map_camilla_to_spotify(
                             last_camilla[0],
@@ -781,8 +711,9 @@ def run_daemon() -> int:
                     pending = spotify_sync.pending
                     assert pending is not None
                     try:
-                        send_spotify_volume(
-                            int(pending["id"]), int(pending["volume"])
+                        send_datagram(
+                            f"{int(pending['id'])}:{int(pending['volume'])}",
+                            SPOTIFY_COMMAND_SOCKET_PATH,
                         )
                         spotify_sync.mark_sent(tracker_now)
                     except OSError as exc:
@@ -872,25 +803,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"AirPlay volume notification failed: {exc}", file=sys.stderr)
             return 1
-    if len(argv) != 1:
-        print(
-            "usage: airplay_volume_bridge.py [--daemon | --notify AIRPLAY_DB | --notify-spotify | --airplay-start | --airplay-stop]",
-            file=sys.stderr,
-        )
-        return 2
-    try:
-        airplay_db = float(argv[0].split(",", 1)[0])
-        result = apply_volume(airplay_db)
-        print(
-            f"AirPlay {result['airplay_db']:.2f} -> CamillaDSP "
-            f"{result['camilla_db']:.2f} dB, mute={result['muted']}",
-            flush=True,
-        )
-        return 0
-    except Exception as exc:
-        write_status({"ok": False, "error": str(exc), "updated_at": time.time()})
-        print(f"AirPlay volume bridge failed: {exc}", file=sys.stderr, flush=True)
-        return 1
+    print(
+        "usage: airplay_volume_bridge.py [--daemon | --notify AIRPLAY_DB | --notify-spotify | --airplay-start | --airplay-stop]",
+        file=sys.stderr,
+    )
+    return 2
 
 
 if __name__ == "__main__":

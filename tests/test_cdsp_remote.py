@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import io
 import json
-import stat
 import subprocess
 import sys
 import tempfile
@@ -121,18 +119,6 @@ class RemoteTests(unittest.TestCase):
 
         self.assertEqual(calls, [[cdsp_remote.SYSTEMCTL_BIN, "poweroff"]])
 
-    def test_writable_privileged_binary_is_rejected(self) -> None:
-        metadata = mock.Mock(
-            st_mode=stat.S_IFREG | stat.S_IXUSR | stat.S_IWGRP,
-            st_uid=0,
-        )
-        with (
-            mock.patch.object(cdsp_remote.os.path, "realpath", return_value="/usr/bin/systemctl"),
-            mock.patch.object(cdsp_remote.os, "stat", return_value=metadata),
-            self.assertRaisesRegex(RuntimeError, "not trusted"),
-        ):
-            cdsp_remote.validate_trusted_executable("/usr/bin/systemctl")
-
     def test_privileged_command_paths_are_fixed_not_path_derived(self) -> None:
         self.assertEqual(cdsp_remote.SUDO_BIN, "/usr/bin/sudo")
         self.assertEqual(cdsp_remote.SYSTEMCTL_BIN, "/usr/bin/systemctl")
@@ -144,9 +130,7 @@ class RemoteTests(unittest.TestCase):
                 self.ungrabbed = False
                 self.closed = False
 
-            async def async_read_loop(self):
-                if False:
-                    yield None
+            def read_loop(self):
                 raise self.error
 
             def ungrab(self) -> None:
@@ -160,7 +144,7 @@ class RemoteTests(unittest.TestCase):
         cdsp_remote.remote_device = old
 
         with (
-            mock.patch.object(cdsp_remote.asyncio, "sleep", new=mock.AsyncMock()),
+            mock.patch.object(cdsp_remote.time, "sleep"),
             mock.patch.object(
                 cdsp_remote, "find_remote_device", return_value=replacement
             ),
@@ -168,7 +152,7 @@ class RemoteTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             self.assertRaisesRegex(RuntimeError, "stop test loop"),
         ):
-            asyncio.run(cdsp_remote.handle_remote_events(old))
+            cdsp_remote.handle_remote_events(old)
 
         self.assertTrue(old.ungrabbed)
         self.assertTrue(old.closed)

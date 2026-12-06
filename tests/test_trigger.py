@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import io
 import sys
+import threading
 import types
 import unittest
 from unittest import mock
@@ -24,6 +24,15 @@ if "RPi.GPIO" not in sys.modules:
 from scripts import trigger
 
 
+class StopAfterErrorBackoff(threading.Event):
+    """Polls return at once; the longer error backoff ends the loop."""
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if timeout is not None and timeout > trigger.CHECK_INTERVAL:
+            self.set()
+        return self.is_set()
+
+
 class TriggerRecoveryTests(unittest.TestCase):
     def test_stale_client_is_replaced_without_dropping_relay(self) -> None:
         first_client = mock.Mock()
@@ -40,22 +49,14 @@ class TriggerRecoveryTests(unittest.TestCase):
         gpio.OUT = 1
         gpio.HIGH = 1
         gpio.LOW = 0
-        stop = asyncio.Event()
+        stop = StopAfterErrorBackoff()
 
-        async def stop_after_recovery(_seconds: float) -> None:
-            stop.set()
-
-        async def exercise() -> None:
-            with (
-                mock.patch.object(trigger, "CamillaClient", clients),
-                mock.patch.object(trigger, "GPIO", gpio),
-                mock.patch.object(trigger, "CHECK_INTERVAL", 0.001),
-                mock.patch.object(trigger.asyncio, "sleep", new=stop_after_recovery),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                await trigger.relay_control(stop, asyncio.Event())
-
-        asyncio.run(exercise())
+        with (
+            mock.patch.object(trigger, "CamillaClient", clients),
+            mock.patch.object(trigger, "GPIO", gpio),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            trigger.relay_control(stop, threading.Event())
 
         self.assertEqual(clients.call_count, 2)
         first_client.disconnect.assert_called_once()

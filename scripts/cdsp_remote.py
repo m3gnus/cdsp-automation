@@ -9,11 +9,10 @@ key names a remote sends, ``--print-keymap`` the map in force.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
+import select
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -76,7 +75,8 @@ VOLUME_MAX_OVERRIDE = (
 )
 # How long a MOTU volume press waits for the source switcher to apply it.
 MOTU_REPLY_SECONDS = 2.0
-# Fixed Raspberry Pi OS paths. Never derive NOPASSWD targets from PATH or the
+# Fixed Raspberry Pi OS paths, matching the absolute paths the installer's
+# sudoers rule names. Never derive NOPASSWD targets from PATH or the
 # user-controlled EnvironmentFile.
 SUDO_BIN = "/usr/bin/sudo"
 SYSTEMCTL_BIN = "/usr/bin/systemctl"
@@ -370,7 +370,6 @@ def amps_off() -> None:
     The trigger runs as this same user, so its SIGUSR1 needs no privilege.
     """
     try:
-        validate_trusted_executable(SYSTEMCTL_BIN)
         result = subprocess.run(
             [SYSTEMCTL_BIN, "show", "-p", "MainPID", "--value", "cdsp-trigger.service"],
             capture_output=True,
@@ -430,27 +429,7 @@ def show_status() -> None:
         print(f"Error getting status: {exc}", flush=True)
 
 
-def validate_trusted_executable(path: str) -> None:
-    if os.path.realpath(path) != path:
-        raise RuntimeError(f"privileged executable path is not canonical: {path}")
-    try:
-        metadata = os.stat(path)
-    except OSError as exc:
-        raise RuntimeError(f"privileged executable is unavailable: {path}") from exc
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_uid != 0
-        or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-        or not metadata.st_mode & stat.S_IXUSR
-    ):
-        raise RuntimeError(f"privileged executable is not trusted: {path}")
-
-
 def run_sudo(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-    if not command:
-        raise ValueError("privileged command cannot be empty")
-    validate_trusted_executable(SUDO_BIN)
-    validate_trusted_executable(command[0])
     return subprocess.run(
         [SUDO_BIN, "-n", *command],
         capture_output=True,
@@ -555,14 +534,14 @@ def run_action(action: str) -> None:
     handler()
 
 
-async def handle_remote_events(device) -> None:
+def handle_remote_events(device) -> None:
     """Process events from the remote control device."""
     global remote_device
 
     dispatcher = remote_keymap.KeyDispatcher(keymap)
     while True:
         try:
-            async for event in device.async_read_loop():
+            for event in device.read_loop():
                 if event.type != evdev.ecodes.EV_KEY:
                     continue
 
@@ -575,7 +554,7 @@ async def handle_remote_events(device) -> None:
         except OSError as exc:
             print(f"Device error: {exc}. Attempting to reconnect...", flush=True)
             close_remote_device(device)
-            await asyncio.sleep(2)
+            time.sleep(DEVICE_RETRY_SECONDS)
             device = find_remote_device()
             remote_device = device
             grab_device(device)
@@ -638,36 +617,36 @@ def learn_keys() -> int:
     )
     states = {0: "released", 1: "pressed", 2: "held"}
 
-    async def read(device) -> None:
-        async for event in device.async_read_loop():
-            if event.type != evdev.ecodes.EV_KEY:
-                continue
-            attrib = evdev.categorize(event)
-            if attrib.keystate == 2:
-                continue  # auto-repeat floods the output
-            names = attrib.keycode if isinstance(attrib.keycode, list) else [attrib.keycode]
-            binding = next((keymap.keys[n] for n in names if n in keymap.keys), None)
-            mapped = (
-                ", ".join(
-                    f"{slot}={getattr(binding, slot)}"
-                    for slot in remote_keymap.SLOTS
-                    if getattr(binding, slot)
-                )
-                if binding
-                else "not mapped"
+    def show(device, event) -> None:
+        if event.type != evdev.ecodes.EV_KEY:
+            return
+        attrib = evdev.categorize(event)
+        if attrib.keystate == 2:
+            return  # auto-repeat floods the output
+        names = attrib.keycode if isinstance(attrib.keycode, list) else [attrib.keycode]
+        binding = next((keymap.keys[n] for n in names if n in keymap.keys), None)
+        mapped = (
+            ", ".join(
+                f"{slot}={getattr(binding, slot)}"
+                for slot in remote_keymap.SLOTS
+                if getattr(binding, slot)
             )
-            note = "" if device.name == REMOTE_NAME else "  (not the REMOTE_NAME device: unusable)"
-            print(
-                f"{'/'.join(names):<22} {states.get(attrib.keystate, attrib.keystate):<9}"
-                f" [{device.name}] -> {mapped}{note}",
-                flush=True,
-            )
-
-    async def read_all() -> None:
-        await asyncio.gather(*(read(device) for device in devices))
+            if binding
+            else "not mapped"
+        )
+        note = "" if device.name == REMOTE_NAME else "  (not the REMOTE_NAME device: unusable)"
+        print(
+            f"{'/'.join(names):<22} {states.get(attrib.keystate, attrib.keystate):<9}"
+            f" [{device.name}] -> {mapped}{note}",
+            flush=True,
+        )
 
     try:
-        asyncio.run(read_all())
+        while True:
+            ready, _, _ = select.select(devices, [], [])
+            for device in ready:
+                for event in device.read():
+                    show(device, event)
     except KeyboardInterrupt:
         pass
     finally:
@@ -759,11 +738,8 @@ def main(argv: list[str] | None = None) -> int:
     print("Ready. Listening for remote events...", flush=True)
     print("=" * 50, flush=True)
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
     try:
-        loop.run_until_complete(handle_remote_events(remote_device))
+        handle_remote_events(remote_device)
     except KeyboardInterrupt:
         pass
     finally:

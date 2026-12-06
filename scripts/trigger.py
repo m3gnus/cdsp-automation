@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import signal
+import threading
 import time
 
 import RPi.GPIO as GPIO
@@ -30,7 +30,7 @@ def reset_camilladsp_client(client: CamillaClient) -> CamillaClient:
     return CamillaClient(CAMILLA_IP, CAMILLA_PORT)
 
 
-async def relay_control(stop: asyncio.Event, manual_off: asyncio.Event) -> None:
+def relay_control(stop: threading.Event, manual_off: threading.Event) -> None:
     cdsp = CamillaClient(CAMILLA_IP, CAMILLA_PORT)
     silence_seconds = 0.0
     relay_on = False
@@ -85,13 +85,10 @@ async def relay_control(stop: asyncio.Event, manual_off: asyncio.Event) -> None:
                     last_error_message = message
                     next_error_log = now + 30
                 cdsp = reset_camilladsp_client(cdsp)
-                await asyncio.sleep(2)
+                stop.wait(2)
                 continue
 
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=CHECK_INTERVAL)
-            except asyncio.TimeoutError:
-                pass
+            stop.wait(CHECK_INTERVAL)
     finally:
         try:
             GPIO.output(POWER_GPIO, GPIO.LOW)
@@ -99,24 +96,15 @@ async def relay_control(stop: asyncio.Event, manual_off: asyncio.Event) -> None:
             GPIO.cleanup()
 
 
-async def main() -> int:
-    stop = asyncio.Event()
-    manual_off = asyncio.Event()
-    loop = asyncio.get_running_loop()
+def main() -> int:
+    stop = threading.Event()
+    manual_off = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(signum, stop.set)
-        except NotImplementedError:
-            signal.signal(signum, lambda _sig, _frame: stop.set())
-
-    try:
-        loop.add_signal_handler(signal.SIGUSR1, manual_off.set)
-    except NotImplementedError:
-        signal.signal(signal.SIGUSR1, lambda _sig, _frame: manual_off.set())
-
-    await relay_control(stop, manual_off)
+        signal.signal(signum, lambda _sig, _frame: stop.set())
+    signal.signal(signal.SIGUSR1, lambda _sig, _frame: manual_off.set())
+    relay_control(stop, manual_off)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    raise SystemExit(main())

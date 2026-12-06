@@ -230,7 +230,6 @@ def test_select_source_pins_only_a_source_with_a_config(tmp_path: Path) -> None:
 def test_amps_off_signals_the_trigger_without_sudo() -> None:
     completed = SimpleNamespace(stdout="4242\n", returncode=0)
     with (
-        mock.patch.object(cdsp_remote, "validate_trusted_executable"),
         mock.patch.object(cdsp_remote.subprocess, "run", return_value=completed) as run,
         mock.patch.object(cdsp_remote.os, "kill") as kill,
         contextlib.redirect_stdout(io.StringIO()),
@@ -244,7 +243,6 @@ def test_amps_off_signals_the_trigger_without_sudo() -> None:
 def test_amps_off_does_nothing_when_the_trigger_is_not_running() -> None:
     completed = SimpleNamespace(stdout="0\n", returncode=0)
     with (
-        mock.patch.object(cdsp_remote, "validate_trusted_executable"),
         mock.patch.object(cdsp_remote.subprocess, "run", return_value=completed),
         mock.patch.object(cdsp_remote.os, "kill") as kill,
         contextlib.redirect_stdout(io.StringIO()),
