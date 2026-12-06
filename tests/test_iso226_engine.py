@@ -493,11 +493,24 @@ class EngineDownloadTests(unittest.TestCase):
             (root / "camilladsp-iso226").mkdir()
             copy = root / "scripts" / BUILDER.name
             copy.write_bytes(BUILDER.read_bytes())
+            helper = BUILDER.with_name("prebuilt_release.sh")
+            (root / "scripts" / helper.name).write_bytes(helper.read_bytes())
             patch = root / "camilladsp-iso226" / "camilladsp-v4.1.3-iso226.patch"
             patch.write_text("a different patch\n", encoding="utf-8")
             changed = tag(copy)
         self.assertTrue(re.match(r"^camilladsp-iso226-[0-9a-f]{12}$", changed), changed)
         self.assertNotEqual(changed, pinned)
+
+    def test_pinned_release_tag_matches_the_patch(self) -> None:
+        """A Pi downloads RELEASE_TAG without the patch; CI publishes under the
+        tag the patch hashes to.  A patch change must bump the pin."""
+        computed = subprocess.run(
+            ["bash", str(BUILDER), "--release-tag"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        pinned = re.search(r'^RELEASE_TAG="([^"]+)"$', BUILDER.read_text(), re.M)
+        self.assertIsNotNone(pinned)
+        self.assertEqual(pinned.group(1), computed)
 
 if __name__ == "__main__":
     unittest.main()

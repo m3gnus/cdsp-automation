@@ -10,18 +10,22 @@ DROPIN_DIR="${CDSP_AUTOMATION_RASPOTIFY_DROPIN_DIR:-/etc/systemd/system/raspotif
 DROPIN="$DROPIN_DIR/cdsp-volume-sync.conf"
 CALLBACK="${CDSP_AUTOMATION_VOLUME_CALLBACK:-/usr/local/libexec/airplay_volume_bridge.py}"
 MARKER="${CDSP_AUTOMATION_LIBRESPOT_MARKER:-/var/lib/cdsp-automation/librespot-volume-sync.sha256}"
-# Only this exact marker format is understood.  Anything else - including the
-# markers older deployments left behind - is treated as "unknown", which forces
-# one rebuild and then rewrites the file in this format.
-MARKER_FORMAT="cdsp-volume-sync/2"
+# The marker records the release tag of the installed receiver.  Only this
+# exact format is understood: anything else - including the patch-digest
+# markers older deployments left behind - forces one re-download and is then
+# rewritten in this format.
+MARKER_FORMAT="cdsp-volume-sync/3"
+# Bump to publish a fresh build of an unchanged patch.
+BUILD_FORMAT="cdsp-volume-sync/2"
 BUILD_FEATURES="alsa-backend,native-tls,with-avahi"
-# The receiver is compiled once by .github/workflows/prebuilt-binaries.yml and
-# published as a release asset, so no Pi needs a Rust toolchain.  Set
-# CDSP_AUTOMATION_BUILD_FROM_SOURCE=1 (with Rust and pkg-config installed) to
-# compile it here instead, e.g. on a CPU the release does not cover.
-RELEASES_URL="${CDSP_AUTOMATION_RELEASES_URL:-https://github.com/m3gnus/cdsp-automation/releases/download}"
-BUILD_FROM_SOURCE="${CDSP_AUTOMATION_BUILD_FROM_SOURCE:-0}"
 ASSET_NAME="librespot-cdsp"
+# Only read by CI and source builds; a Pi installs RELEASE_TAG's binary.
+PATCH_FILE="$SCRIPT_DIR/../librespot-volume-sync/librespot-v0.8.0-volume-sync.patch"
+# What `--release-tag` computes from the patch; tests/test_volume_sync.py
+# fails until this is updated after a patch change.
+RELEASE_TAG="librespot-cdsp-82a932242f75"
+# shellcheck source=prebuilt_release.sh
+source "$SCRIPT_DIR/prebuilt_release.sh"
 
 : "${SPOTIFY_ALSA_DEVICE:=}"
 # Fixed in scripts/settings.py too.
@@ -72,44 +76,14 @@ Group=$VOLUME_SYNC_GROUP
 EOF
 }
 
-sha256_stream() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
-  else
-    shasum -a 256 | awk '{print $1}'
-  fi
-}
-
-# Digest of everything that decides what the compiled binary contains.  The
-# rendered unit is deliberately excluded: a device or socket change must
-# redeploy the drop-in, never recompile Rust.
-source_digest() {
-  local patch_file="$1"
-  printf '%s\n%s\n%s\n%s\n' \
-    "$MARKER_FORMAT" \
-    "$UPSTREAM_COMMIT" \
-    "$(sha256_stream < "$patch_file")" \
-    "$BUILD_FEATURES" | sha256_stream
-}
-
-# The release a patch's binary is published under.  Derived from the same
-# digest as the marker, so a changed patch can never be served an old binary.
-release_tag() {
-  local digest
-  digest="$(source_digest "$1")"
-  printf 'librespot-cdsp-%s\n' "${digest:0:12}"
-}
-
-machine_arch() {
-  local arch
-  arch="$(uname -m)"
-  [[ "$arch" == arm64 ]] && arch=aarch64
-  printf '%s\n' "$arch"
+computed_release_tag() {
+  digest_tag librespot-cdsp "$BUILD_FORMAT" "$UPSTREAM_COMMIT" \
+    "$(sha256_stream < "$PATCH_FILE")" "$BUILD_FEATURES"
 }
 
 # Clone, patch, test and compile; prints the binary's path.
 compile_candidate() {
-  local patch_file="$1" required
+  local required
   for required in git cargo rustc pkg-config; do
     command -v "$required" >/dev/null || { echo "Missing build prerequisite: $required" >&2; return 1; }
   done
@@ -117,8 +91,8 @@ compile_candidate() {
   # Build output goes to stderr so stdout carries only the binary's path.
   git clone --filter=blob:none "$UPSTREAM_URL" "$BUILD_DIR/librespot" >&2 || return 1
   git -C "$BUILD_DIR/librespot" checkout --detach "$UPSTREAM_COMMIT" >&2 || return 1
-  git -C "$BUILD_DIR/librespot" apply --check "$patch_file" >&2 || return 1
-  git -C "$BUILD_DIR/librespot" apply "$patch_file" >&2 || return 1
+  git -C "$BUILD_DIR/librespot" apply --check "$PATCH_FILE" >&2 || return 1
+  git -C "$BUILD_DIR/librespot" apply "$PATCH_FILE" >&2 || return 1
   cargo test --manifest-path "$BUILD_DIR/librespot/Cargo.toml" \
     -p librespot-playback --no-default-features --features alsa-backend,native-tls >&2 || return 1
   cargo build --release --manifest-path "$BUILD_DIR/librespot/Cargo.toml" \
@@ -126,29 +100,10 @@ compile_candidate() {
   printf '%s\n' "$BUILD_DIR/librespot/target/release/librespot"
 }
 
-# Download the published binary for this patch and CPU; prints its path.
+# Download the published binary for this CPU; prints its path.
 fetch_candidate() {
-  local patch_file="$1" tag arch url file expected actual
-  tag="$(release_tag "$patch_file")"
-  arch="$(machine_arch)"
-  url="$RELEASES_URL/$tag/$ASSET_NAME-$arch"
-  file="$BUILD_DIR/librespot-cdsp"
-  echo "Downloading the prebuilt Spotify Connect receiver ($tag, $arch)..." >&2
-  if ! curl -fsSL --retry 3 -o "$file" "$url" \
-     || ! curl -fsSL --retry 3 -o "$file.sha256" "$url.sha256"; then
-    echo "No prebuilt Spotify Connect receiver at $url." >&2
-    echo "Either the release for this patch is not published yet, or $arch is not a" >&2
-    echo "built CPU (64-bit Raspberry Pi OS is).  To compile it here instead, install" >&2
-    echo "Rust and pkg-config and rerun with CDSP_AUTOMATION_BUILD_FROM_SOURCE=1." >&2
-    return 1
-  fi
-  read -r expected _ < "$file.sha256" || expected=""
-  actual="$(sha256_stream < "$file")" || return 1
-  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
-    echo "The downloaded Spotify Connect receiver does not match its published checksum." >&2
-    return 1
-  fi
-  chmod 0755 "$file" || return 1
+  local file="$BUILD_DIR/librespot-cdsp"
+  fetch_release_asset "$RELEASE_TAG" "$ASSET_NAME" "$file" "Spotify Connect receiver" || return 1
   printf '%s\n' "$file"
 }
 
@@ -160,7 +115,7 @@ marker_matches() {
 }
 
 write_marker() {
-  local digest="$1" marker_tmp install_user install_group
+  local tag="$1" marker_tmp install_user install_group
   install_user="$(id -un)"
   install_group="$(id -gn)"
   if [[ ! "$install_group" =~ ^[a-zA-Z0-9._-]+$ ]]; then
@@ -168,7 +123,7 @@ write_marker() {
     return 1
   fi
   marker_tmp="$BUILD_DIR/librespot-volume-sync.marker"
-  printf '%s %s\n' "$MARKER_FORMAT" "$digest" > "$marker_tmp"
+  printf '%s %s\n' "$MARKER_FORMAT" "$tag" > "$marker_tmp"
   sudo install -d -m 0750 -o "$install_user" -g "$install_group" "$(dirname "$MARKER")"
   sudo install -m 0644 "$marker_tmp" "$MARKER"
 }
@@ -219,11 +174,7 @@ warn_about_unknown_device() {
 }
 
 main() {
-  local patch_file digest candidate dropin_candidate pid
-  patch_file="$SCRIPT_DIR/../librespot-volume-sync/librespot-v0.8.0-volume-sync.patch"
-  if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
-    patch_file="$1"
-  fi
+  local candidate dropin_candidate pid
 
   if [[ "${1:-}" == "--uninstall" ]]; then
     uninstall
@@ -233,23 +184,20 @@ main() {
     render_dropin
     exit 0
   fi
-  # CI entry points: name the release this patch belongs to, and compile the
+  # CI entry points: name the release the patch belongs to, and compile the
   # asset for it.  Neither touches the installed receiver.
   if [[ "${1:-}" == "--release-tag" ]]; then
-    release_tag "$patch_file"
+    computed_release_tag
     exit 0
   fi
   if [[ "${1:-}" == "--build-only" ]]; then
-    local out_dir="${2:?usage: $0 --build-only OUT_DIR}" asset
+    local out_dir="${2:?usage: $0 --build-only OUT_DIR}"
     BUILD_DIR="$(mktemp -d)"
     trap 'rm -rf "$BUILD_DIR"' EXIT
-    candidate="$(compile_candidate "$patch_file")"
+    candidate="$(compile_candidate)"
     "$candidate" --version | grep -q 'librespot 0.8.0'
-    mkdir -p "$out_dir"
-    asset="$ASSET_NAME-$(machine_arch)"
-    install -m 0755 "$candidate" "$out_dir/$asset"
-    printf '%s  %s\n' "$(sha256_stream < "$out_dir/$asset")" "$asset" > "$out_dir/$asset.sha256"
-    echo "Built $out_dir/$asset for $(release_tag "$patch_file")"
+    publish_asset "$candidate" "$out_dir" "$ASSET_NAME"
+    echo "Built $out_dir for $(computed_release_tag)"
     exit 0
   fi
 
@@ -258,34 +206,32 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  [[ -f "$patch_file" ]] || { echo "librespot volume-sync patch not found: $patch_file" >&2; exit 1; }
   [[ -x "$CALLBACK" ]] || { echo "Install the network volume bridge before librespot volume sync" >&2; exit 1; }
 
   dropin_candidate="$BUILD_DIR/cdsp-volume-sync.conf"
   render_dropin > "$dropin_candidate"
-  digest="$(source_digest "$patch_file")"
 
   local rebuild=true
-  if marker_matches "$digest" && [[ -f "$TARGET" ]]; then
+  if marker_matches "$RELEASE_TAG" && [[ -f "$TARGET" ]]; then
     rebuild=false
   fi
   if [[ "$rebuild" == false ]] &&
      [[ -f "$DROPIN" ]] && cmp -s "$dropin_candidate" "$DROPIN"; then
-    echo "Spotify volume sync is already current (patch and receiver unchanged)."
+    echo "Spotify volume sync is already current ($RELEASE_TAG)."
     warn_about_unknown_device
     exit 0
   fi
 
   if [[ "$rebuild" == true ]]; then
     if [[ "$BUILD_FROM_SOURCE" == 1 ]]; then
-      candidate="$(compile_candidate "$patch_file")"
+      candidate="$(compile_candidate)"
     else
-      candidate="$(fetch_candidate "$patch_file")"
+      candidate="$(fetch_candidate)"
     fi
     # Also proves a downloaded binary's shared libraries resolve on this system.
     "$candidate" --version | grep -q 'librespot 0.8.0'
   else
-    echo "Patched librespot is already installed for this patch; reusing $TARGET."
+    echo "Patched librespot $RELEASE_TAG is already installed; reusing $TARGET."
     candidate=""
   fi
 
@@ -318,7 +264,7 @@ main() {
     exit 1
   fi
   deployment_complete=true
-  write_marker "$digest"
+  write_marker "$RELEASE_TAG"
   warn_about_unknown_device
   echo "Installed bidirectional Spotify Connect volume sync through CamillaDSP."
 }

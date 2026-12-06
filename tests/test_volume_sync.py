@@ -313,7 +313,7 @@ if marker_matches "different"; then echo "any-digest-accepted" >> {log!s}; else 
                 ["rebuild", "rewritten", "digest-checked"],
             )
             self.assertTrue(
-                    marker.read_text(encoding="utf-8").startswith("cdsp-volume-sync/2 ")
+                    marker.read_text(encoding="utf-8").startswith("cdsp-volume-sync/3 ")
             )
 
     def _fetch(self, root: Path, checksum: str) -> subprocess.CompletedProcess[str]:
@@ -334,9 +334,8 @@ curl() {{
   esac
 }}
 BUILD_DIR={build!s}
-patch={REPOSITORY / "librespot-volume-sync" / "librespot-v0.8.0-volume-sync.patch"}
-echo "tag=$(release_tag "$patch")"
-candidate="$(fetch_candidate "$patch")" || {{ echo "status=$?"; exit 0; }}
+echo "tag=$RELEASE_TAG"
+candidate="$(fetch_candidate)" || {{ echo "status=$?"; exit 0; }}
 echo "candidate=$candidate"
 """
         return subprocess.run(
@@ -365,11 +364,22 @@ echo "candidate=$candidate"
             self.assertIn("status=1", tampered.stdout)
             self.assertIn("does not match its published checksum", tampered.stderr)
 
+    def test_pinned_release_tag_matches_the_patch(self) -> None:
+        """A Pi downloads RELEASE_TAG without the patch; CI publishes under the
+        tag the patch hashes to.  A patch change must bump the pin."""
+        computed = subprocess.run(
+            ["bash", str(BUILDER), "--release-tag"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        pinned = re.search(r'^RELEASE_TAG="([^"]+)"$', BUILDER.read_text(), re.M)
+        self.assertIsNotNone(pinned)
+        self.assertEqual(pinned.group(1), computed)
+
     def test_receiver_install_compiles_only_when_asked(self) -> None:
         builder = BUILDER.read_text(encoding="utf-8")
         main = builder.split("main() {", 1)[1]
         self.assertIn('if [[ "$BUILD_FROM_SOURCE" == 1 ]]; then', main)
-        self.assertIn('candidate="$(fetch_candidate "$patch_file")"', main)
+        self.assertIn('candidate="$(fetch_candidate)"', main)
         self.assertNotIn("\n    cargo ", main)
 
     def test_uninstall_removes_the_receiver(self) -> None:

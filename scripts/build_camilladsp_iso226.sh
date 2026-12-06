@@ -5,46 +5,24 @@ export PATH="$HOME/.cargo/bin:$PATH"
 UPSTREAM_URL="https://github.com/HEnquist/camilladsp.git"
 UPSTREAM_COMMIT="05e9cfcdf43c0dfe078ed3feb8af4c8bd701fd74"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Only read by CI and source builds; a Pi installs RELEASE_TAG's binary.
 PATCH_FILE="$SCRIPT_DIR/../camilladsp-iso226/camilladsp-v4.1.3-iso226.patch"
-if [[ -n "${1:-}" && "${1:-}" != --* ]]; then
-  PATCH_FILE="$1"
-fi
 TARGET="${CDSP_AUTOMATION_CAMILLADSP_TARGET:-/usr/local/bin/camilladsp}"
 BACKUP="${CDSP_AUTOMATION_CAMILLADSP_BACKUP:-$TARGET.pre-iso226}"
 # While this receipt names the Iso226 engine, the source switcher and the
 # control UI offer ISO 226 loudness.
 RECEIPT="${CDSP_AUTOMATION_ISO226_RECEIPT:-/var/lib/cdsp-automation/iso226-engine.json}"
-# The engine is compiled once by .github/workflows/prebuilt-binaries.yml and
-# published as a release asset, so no Pi needs a Rust toolchain.  Set
-# CDSP_AUTOMATION_BUILD_FROM_SOURCE=1 (with Rust 1.90+ installed) to compile it
-# here instead, e.g. on a CPU the release does not cover.
-RELEASES_URL="${CDSP_AUTOMATION_RELEASES_URL:-https://github.com/m3gnus/cdsp-automation/releases/download}"
-BUILD_FROM_SOURCE="${CDSP_AUTOMATION_BUILD_FROM_SOURCE:-0}"
 ASSET_NAME="camilladsp"
 # Bump to publish a fresh build of an unchanged patch.
 BUILD_FORMAT="camilladsp-iso226/1"
+# What `--release-tag` computes from the patch; tests/test_iso226_engine.py
+# fails until this is updated after a patch change.
+RELEASE_TAG="camilladsp-iso226-a42a48498381"
+# shellcheck source=prebuilt_release.sh
+source "$SCRIPT_DIR/prebuilt_release.sh"
 
-sha256_stream() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
-  else
-    shasum -a 256 | awk '{print $1}'
-  fi
-}
-
-# Everything that decides what the compiled binary contains.  The release tag
-# is derived from it, so a changed patch can never be served an old binary.
-release_tag() {
-  local digest
-  digest="$(printf '%s\n%s\n%s\n' "$BUILD_FORMAT" "$UPSTREAM_COMMIT" "$(sha256_stream < "$PATCH_FILE")" | sha256_stream)"
-  printf 'camilladsp-iso226-%s\n' "${digest:0:12}"
-}
-
-machine_arch() {
-  local arch
-  arch="$(uname -m)"
-  [[ "$arch" == arm64 ]] && arch=aarch64
-  printf '%s\n' "$arch"
+computed_release_tag() {
+  digest_tag camilladsp-iso226 "$BUILD_FORMAT" "$UPSTREAM_COMMIT" "$(sha256_stream < "$PATCH_FILE")"
 }
 
 # Clone, patch, test and compile; leaves the binary at $CANDIDATE.
@@ -66,29 +44,9 @@ compile_candidate() {
   CANDIDATE="$BUILD_DIR/camilladsp/target/release/camilladsp"
 }
 
-# Download the published binary for this patch and CPU; leaves it at $CANDIDATE.
 fetch_candidate() {
-  local tag arch url expected actual
-  tag="$(release_tag)"
-  arch="$(machine_arch)"
-  url="$RELEASES_URL/$tag/$ASSET_NAME-$arch"
   CANDIDATE="$BUILD_DIR/camilladsp"
-  echo "Downloading the prebuilt ISO 226 engine ($tag, $arch)..."
-  if ! curl -fsSL --retry 3 -o "$CANDIDATE" "$url" \
-     || ! curl -fsSL --retry 3 -o "$CANDIDATE.sha256" "$url.sha256"; then
-    echo "No prebuilt ISO 226 engine at $url." >&2
-    echo "Either the release for this patch is not published yet, or $arch is not a" >&2
-    echo "built CPU (64-bit Raspberry Pi OS is).  To compile it here instead, install" >&2
-    echo "Rust 1.90+ and rerun with CDSP_AUTOMATION_BUILD_FROM_SOURCE=1." >&2
-    exit 1
-  fi
-  read -r expected _ < "$CANDIDATE.sha256" || expected=""
-  actual="$(sha256_stream < "$CANDIDATE")"
-  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
-    echo "The downloaded ISO 226 engine does not match its published checksum." >&2
-    exit 1
-  fi
-  chmod 0755 "$CANDIDATE"
+  fetch_release_asset "$RELEASE_TAG" "$ASSET_NAME" "$CANDIDATE" "ISO 226 engine"
 }
 
 if [[ "${1:-}" == "--uninstall" ]]; then
@@ -156,15 +114,10 @@ if [[ "${1:-}" == "--preflight" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$PATCH_FILE" ]]; then
-  echo "ISO 226 patch not found: $PATCH_FILE" >&2
-  exit 1
-fi
-
-# CI entry points: name the release this patch belongs to, and compile the
+# CI entry points: name the release the patch belongs to, and compile the
 # asset for it.  Neither touches the running engine.
 if [[ "${1:-}" == "--release-tag" ]]; then
-  release_tag
+  computed_release_tag
   exit 0
 fi
 if [[ "${1:-}" == "--build-only" ]]; then
@@ -172,11 +125,8 @@ if [[ "${1:-}" == "--build-only" ]]; then
   BUILD_DIR="$(mktemp -d)"
   trap 'rm -rf "$BUILD_DIR"' EXIT
   compile_candidate
-  mkdir -p "$out_dir"
-  asset="$ASSET_NAME-$(machine_arch)"
-  install -m 0755 "$CANDIDATE" "$out_dir/$asset"
-  printf '%s  %s\n' "$(sha256_stream < "$out_dir/$asset")" "$asset" > "$out_dir/$asset.sha256"
-  echo "Built $out_dir/$asset for $(release_tag)"
+  publish_asset "$CANDIDATE" "$out_dir" "$ASSET_NAME"
+  echo "Built $out_dir for $(computed_release_tag)"
   exit 0
 fi
 
@@ -190,7 +140,7 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
 if [[ "$BUILD_FROM_SOURCE" == 1 ]]; then
   compile_candidate
 else
-  fetch_candidate
+  fetch_candidate || exit 1
 fi
 # Also proves a downloaded binary's shared libraries resolve on this system.
 "$CANDIDATE" --version >/dev/null
