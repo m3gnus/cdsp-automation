@@ -2,24 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import io
-import sys
 import threading
-import types
 import unittest
 from unittest import mock
 
-
-if "camilladsp" not in sys.modules:
-    camilladsp = types.ModuleType("camilladsp")
-    camilladsp.CamillaClient = object
-    sys.modules["camilladsp"] = camilladsp
-
-if "RPi.GPIO" not in sys.modules:
-    rpi = types.ModuleType("RPi")
-    gpio = types.ModuleType("RPi.GPIO")
-    rpi.GPIO = gpio
-    sys.modules["RPi"] = rpi
-    sys.modules["RPi.GPIO"] = gpio
 
 from scripts import trigger
 

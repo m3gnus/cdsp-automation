@@ -12,18 +12,12 @@ import functools
 import io
 import json
 import os
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
-if "camilladsp" not in sys.modules:
-    camilladsp = types.ModuleType("camilladsp")
-    camilladsp.CamillaClient = object
-    sys.modules["camilladsp"] = camilladsp
 
 import motu_volume
 import source_switcher

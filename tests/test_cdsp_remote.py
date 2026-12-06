@@ -4,28 +4,13 @@ import contextlib
 import io
 import json
 import subprocess
-import sys
 import tempfile
-import types
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-
-if "camilladsp" not in sys.modules:
-    camilladsp = types.ModuleType("camilladsp")
-    camilladsp.CamillaClient = object
-    sys.modules["camilladsp"] = camilladsp
-
-if "evdev" not in sys.modules:
-    evdev = types.ModuleType("evdev")
-    evdev.ecodes = types.SimpleNamespace(EV_KEY=1)
-    evdev.categorize = lambda event: event
-    evdev.list_devices = lambda: []
-    evdev.InputDevice = object
-    sys.modules["evdev"] = evdev
 
 import speaker_profiles
 from scripts import cdsp_remote

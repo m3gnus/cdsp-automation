@@ -141,9 +141,6 @@ def _switch(tmp_path: Path, client, *, remember: bool, motu=None, status=None):
         str(target_path): ("toslink", "kantarellen"),
     }
     with contextlib.ExitStack() as stack:
-        stack.enter_context(
-            patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock")
-        )
         stack.enter_context(patch.object(switcher, "validate_config_file"))
         stack.enter_context(patch.object(switcher, "ensure_audio_eq"))
         stack.enter_context(

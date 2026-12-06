@@ -4,17 +4,10 @@ import contextlib
 import importlib
 import io
 import json
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 
-
-if "camilladsp" not in sys.modules:
-    camilladsp = types.ModuleType("camilladsp")
-    camilladsp.CamillaClient = object
-    sys.modules["camilladsp"] = camilladsp
 
 import settings
 from scripts import speaker_profiles

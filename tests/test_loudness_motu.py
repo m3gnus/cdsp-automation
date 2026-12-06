@@ -141,9 +141,6 @@ def _switch_keeping_eq(tmp_path, client, motu, order):
         str(target_path): ("toslink", "kantarellen"),
     }
     with contextlib.ExitStack() as stack:
-        stack.enter_context(
-            patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock")
-        )
         stack.enter_context(patch.object(switcher, "_write_speaker_status"))
         stack.enter_context(
             patch.object(switcher, "managed_config_identity", side_effect=identities.get)

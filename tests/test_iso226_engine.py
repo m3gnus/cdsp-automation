@@ -25,9 +25,6 @@ def _shim(directory: Path, name: str, body: str) -> None:
 class EnginePreflightTests(unittest.TestCase):
     """The builder runs as a subprocess, so these use real PATH shims."""
 
-    def _shim(self, directory: Path, name: str, body: str) -> None:
-        _shim(directory, name, body)
-
     def _preflight(
         self,
         *,
@@ -42,7 +39,7 @@ class EnginePreflightTests(unittest.TestCase):
             binaries = root / "bin"
             binaries.mkdir()
             log = root / "toolchain.log"
-            self._shim(
+            _shim(
                 binaries,
                 "systemctl",
                 "\n".join(
@@ -60,8 +57,8 @@ class EnginePreflightTests(unittest.TestCase):
                     ]
                 ),
             )
-            self._shim(binaries, "sudo", 'exec "$@"')
-            self._shim(
+            _shim(binaries, "sudo", 'exec "$@"')
+            _shim(
                 binaries,
                 "readlink",
                 "\n".join(
@@ -77,7 +74,7 @@ class EnginePreflightTests(unittest.TestCase):
             # Any toolchain use at all is a failure of the "preflight first"
             # contract, so these record instead of working.
             for tool in ("git", "cargo", "rustc", "curl"):
-                self._shim(binaries, tool, f'echo "{tool}" >> "{log}"; exit 1')
+                _shim(binaries, tool, f'echo "{tool}" >> "{log}"; exit 1')
 
             environment = os.environ.copy()
             environment["PATH"] = f"{binaries}:{environment['PATH']}"

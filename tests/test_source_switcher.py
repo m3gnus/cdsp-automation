@@ -4,7 +4,6 @@ import contextlib
 import copy
 import io
 import json
-import sys
 import tempfile
 import types
 import unittest
@@ -18,11 +17,6 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-
-if "camilladsp" not in sys.modules:
-    camilladsp = types.ModuleType("camilladsp")
-    camilladsp.CamillaClient = object
-    sys.modules["camilladsp"] = camilladsp
 
 import audio_eq
 import speaker_profiles
@@ -414,7 +408,6 @@ def test_active_profile_becoming_unavailable_fails_closed(tmp_path: Path) -> Non
     client = SimpleNamespace(volume=FakeSwitcherVolume(mute=False))
     statuses: list[dict] = []
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(
             switcher,
             "speaker_catalog",
@@ -697,7 +690,6 @@ def test_periodic_eq_reconcile_locks_and_rechecks_speaker_selection(
         assert speaker_id == "partymeh"
 
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "audio_control_lock", side_effect=lambda _path: lock("audio")),
         patch.object(
             switcher,
@@ -739,7 +731,6 @@ def test_speaker_config_switch_is_muted_validated_and_volume_clamped(
     )
     statuses: list[dict] = []
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "validate_config_file") as validate,
         patch.object(switcher, "ensure_audio_eq") as eq,
         patch.object(switcher, "_write_speaker_status", side_effect=statuses.append),
@@ -885,7 +876,6 @@ def test_speaker_config_switch_rolls_back_and_latches_mute_on_failure(
     )
     statuses: list[dict] = []
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "CONFIG_DIR", str(tmp_path)),
         patch.object(switcher, "validate_config_file"),
         patch.object(switcher, "_write_speaker_status", side_effect=statuses.append),
@@ -919,7 +909,6 @@ def test_speaker_selection_change_before_the_lock_prevents_the_reload(
     selections = [{"selected": "measurement", "revision": 5}]
     statuses: list[dict] = []
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.dict(switcher.CONFIGS, {"streamer": str(previous)}, clear=True),
         patch.object(switcher, "validate_config_file"),
         patch.object(
@@ -961,7 +950,6 @@ def test_ambiguous_final_unmute_failure_remutes_before_rollback(
         tmp_path, FakeSwitcherGeneral(["running", "running"]), volume=AmbiguousVolume()
     )
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.dict(switcher.CONFIGS, {"streamer": str(previous)}, clear=True),
         patch.object(switcher, "validate_config_file"),
         patch.object(switcher, "ensure_audio_eq"),
@@ -1041,7 +1029,6 @@ def run_verified_switch(
     if statuses is None:
         statuses = []
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "CONFIG_DIR", str(tmp_path)),
         patch.object(switcher, "validate_config_file"),
         patch.object(switcher, "ensure_audio_eq"),
@@ -1415,7 +1402,6 @@ def run_reconciler(
     with (
         patch.object(switcher, "_motu", motu),
         patch.object(switcher, "SOURCE_MOTU_CLOCK", True),
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "time", FakeClock()),
         contextlib.redirect_stdout(io.StringIO()),
     ):
@@ -1485,14 +1471,9 @@ def test_an_unknown_clock_is_never_corrected_on_a_guess(tmp_path: Path) -> None:
     assert events == ["mute:True", "clock:optical", "mute:False"]
 
 
-def test_startup_captures_prior_mute_then_mutes_before_validation(
-    tmp_path: Path,
-) -> None:
+def test_startup_captures_prior_mute_then_mutes_before_validation() -> None:
     client = SimpleNamespace(volume=FakeSwitcherVolume(mute=False))
-    with patch.object(
-        switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"
-    ):
-        restore_mute = switcher.mute_for_startup_validation(client)
+    restore_mute = switcher.mute_for_startup_validation(client)
     assert restore_mute is False
     assert client.volume.mute is True
 
@@ -1520,7 +1501,6 @@ def test_apply_config_publishes_selection_revision(tmp_path: Path) -> None:
     }
     statuses: list[dict] = []
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "SPEAKER_SELECTION_PATH", selection_path),
         patch.object(switcher, "validate_config_file"),
         patch.object(switcher, "ensure_audio_eq"),
@@ -1588,7 +1568,6 @@ def test_connecting_mutes_then_reapplies_and_restores_the_listeners_mute(
             cdsp.volume.set_main_mute(kwargs["restore_mute"])
 
         with (
-            patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
             patch.dict(switcher.CONFIGS, {"streamer": str(config_path)}, clear=True),
             patch.object(switcher, "validate_configs"),
             patch.object(
@@ -1626,7 +1605,6 @@ def test_loop_errors_mute_and_rerun_startup_validation(
     client = switcher_client(str(config_path), connected=True)
     validations: list[str] = []
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.dict(switcher.CONFIGS, {"streamer": str(config_path)}, clear=True),
         patch.object(switcher, "validate_configs", side_effect=validations.append),
         patch.object(
@@ -1809,7 +1787,6 @@ def test_applied_speaker_status_publishes_the_verified_volume_ceiling(
     }
     status_path = tmp_path / "speaker-status.json"
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "SPEAKER_STATUS_PATH", status_path),
         patch.object(switcher, "validate_config_file"),
         patch.object(switcher, "ensure_audio_eq"),
@@ -1848,7 +1825,6 @@ def test_failed_transition_status_leaves_the_controls_failing_closed(
     }
     status_path = tmp_path / "speaker-status.json"
     with (
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "SPEAKER_STATUS_PATH", status_path),
         patch.object(switcher, "validate_config_file"),
         patch.object(switcher, "ensure_audio_eq"),
@@ -2495,7 +2471,6 @@ def run_main(
         patch.object(switcher, "CamillaClient", client_factory),
         patch.object(switcher, "MotuConnection", motu),
         patch.object(switcher, "_motu", None),
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "TOSLINK_MOTU_METERS", toslink_meters),
         patch.object(switcher, "ANALOG_MOTU_METERS", False),
         patch.dict(switcher.CONFIGS, configs, clear=True),
@@ -2758,7 +2733,6 @@ def _transition_fixture(tmp_path: Path, general: object, *, mute: bool = False):
         tmp_path, general, volume=FakeSwitcherVolume(mute=mute)
     )
     guards = [
-        patch.object(switcher, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(switcher, "validate_config_file"),
         patch.object(switcher, "ensure_audio_eq"),
         patch.object(switcher, "_write_speaker_status"),

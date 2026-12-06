@@ -6,6 +6,7 @@ import importlib.util
 import io
 import os
 import re
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +47,6 @@ class VolumeSyncTests(unittest.TestCase):
             / "librespot-v0.8.0-volume-sync.patch"
         ).read_text()
         self.assertIn("d36f9f1907e8cc9d68a93f8ebc6b627b1bf7267d", build)
-        self.assertIn("LIBRESPOT_VOLUME_CTRL=fixed", build)
         self.assertIn("BUILD_FEATURES=\"alsa-backend,native-tls,with-avahi\"", build)
         self.assertIn("LIBRESPOT_ZEROCONF_BACKEND=avahi", build)
         self.assertNotIn("with-libmdns", build)
@@ -217,10 +217,6 @@ class VolumeSyncTests(unittest.TestCase):
             "ExecStart=/usr/local/bin/librespot-cdsp --device hw:CARD=Loopback,DEV=0\n",
             result.stdout,
         )
-        # One value drives both the unit and the health check, so the drop-in
-        # and the post-install probe cannot disagree.
-        builder = BUILDER.read_text(encoding="utf-8")
-        self.assertIn('[[ ! -S "$COMMAND_SOCKET" ]]', builder)
 
     def test_dropin_rejects_settings_that_could_escape_the_unit_file(self) -> None:
         for setting in (
@@ -375,31 +371,6 @@ echo "candidate=$candidate"
         self.assertIsNotNone(pinned)
         self.assertEqual(pinned.group(1), computed)
 
-    def test_receiver_install_compiles_only_when_asked(self) -> None:
-        builder = BUILDER.read_text(encoding="utf-8")
-        main = builder.split("main() {", 1)[1]
-        self.assertIn('if [[ "$BUILD_FROM_SOURCE" == 1 ]]; then', main)
-        self.assertIn('candidate="$(fetch_candidate)"', main)
-        self.assertNotIn("\n    cargo ", main)
-
-    def test_uninstall_removes_the_receiver(self) -> None:
-        builder = BUILDER.read_text(encoding="utf-8")
-        uninstall = builder.split("uninstall() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn('sudo rm -f "$DROPIN" "$TARGET" "$MARKER"', uninstall)
-
-    def test_deployment_completes_only_after_both_services_pass(self) -> None:
-        builder = BUILDER.read_text(encoding="utf-8")
-        health_check = builder.index("Patched librespot did not become healthy.")
-        complete = builder.index("deployment_complete=true")
-        self.assertLess(health_check, complete)
-        self.assertIn(
-            "systemctl is-active --quiet airplay-volume-bridge.service", builder
-        )
-        # Exact names only: no glob may sweep an administrator's own drop-in,
-        # receiver binary or socket out of the way.
-        for shape in ("*volume-sync.conf", "*volume.sock", "librespot-*", "find "):
-            self.assertNotIn(shape, builder, shape)
-
     def test_receiver_stop_keeps_retryable_state_when_peer_enable_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             active = Path(directory) / "active"
@@ -419,6 +390,125 @@ echo "candidate=$candidate"
 
             self.assertEqual(arbiter.owner, "airplay")
             self.assertEqual(active.read_text().strip(), "airplay-active")
+
+
+class ReceiverDeploymentTests(unittest.TestCase):
+    """The builder's main() against a shimmed Pi: download or compile, swap,
+    health check, rollback and uninstall."""
+
+    def _run(
+        self, root: Path, *arguments: str, unhealthy: str = "", from_source: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        socket_path = root / "cmd.sock"
+        if not socket_path.exists():
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(str(socket_path))
+            self.addCleanup(server.close)
+        callback = root / "bridge.py"
+        callback.write_text("#!/bin/sh\n", encoding="utf-8")
+        callback.chmod(0o755)
+        command = f"""
+set -euo pipefail
+export CDSP_AUTOMATION_LIBRESPOT_TARGET={root / "librespot-cdsp"}
+export CDSP_AUTOMATION_RASPOTIFY_DROPIN_DIR={root / "dropins"}
+export CDSP_AUTOMATION_LIBRESPOT_MARKER={root / "marker"}
+export CDSP_AUTOMATION_VOLUME_CALLBACK={callback}
+source {BUILDER}
+COMMAND_SOCKET={socket_path}
+BUILD_FROM_SOURCE={1 if from_source else 0}
+new_receiver() {{
+  echo "$1" >> {root / "how.log"}
+  printf '#!/bin/sh\\necho "librespot 0.8.0 new"\\n' > "$BUILD_DIR/receiver"
+  chmod 0755 "$BUILD_DIR/receiver"
+  echo "$BUILD_DIR/receiver"
+}}
+fetch_candidate() {{ new_receiver fetched; }}
+compile_candidate() {{ new_receiver compiled; }}
+sleep() {{ :; }}
+systemctl() {{
+  case "$1" in
+    is-active) [[ "${{@: -1}}" != "{unhealthy}" ]] ;;
+    show) echo 4321 ;;
+    *) echo "$*" >> {root / "systemctl.log"} ;;
+  esac
+}}
+sudo() {{
+  case "$1" in
+    systemctl) shift; systemctl "$@" ;;
+    readlink) echo "$TARGET" ;;
+    install)
+      local args=()
+      while [[ $# -gt 0 ]]; do
+        case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac
+      done
+      command "${{args[@]}}" ;;
+    *) command "$@" ;;
+  esac
+}}
+main {" ".join(arguments)}
+"""
+        return subprocess.run(
+            ["bash", "-c", command], capture_output=True, text=True,
+            env=os.environ.copy(), check=False,
+        )
+
+    def _previous_install(self, root: Path) -> None:
+        dropins = root / "dropins"
+        dropins.mkdir()
+        (dropins / "cdsp-volume-sync.conf").write_text("old dropin\n", encoding="utf-8")
+        (dropins / "10-operator.conf").write_text("[Service]\n", encoding="utf-8")
+        (root / "librespot-cdsp").write_text("old receiver\n", encoding="utf-8")
+
+    def test_a_healthy_install_downloads_and_records_the_release(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            result = self._run(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "how.log").read_text().split(), ["fetched"])
+            self.assertIn("librespot 0.8.0 new", (root / "librespot-cdsp").read_text())
+            dropin = (root / "dropins" / "cdsp-volume-sync.conf").read_text()
+            self.assertIn("Environment=LIBRESPOT_VOLUME_CTRL=fixed", dropin)
+            self.assertTrue((root / "marker").read_text().startswith("cdsp-volume-sync/3 "))
+
+    def test_only_an_explicit_request_compiles(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            result = self._run(root, from_source=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "how.log").read_text().split(), ["compiled"])
+
+    def test_either_service_failing_rolls_back_to_the_previous_receiver(self) -> None:
+        for service in ("raspotify.service", "airplay-volume-bridge.service"):
+            with self.subTest(service=service), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                self._previous_install(root)
+                result = self._run(root, unhealthy=service)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("did not become healthy", result.stderr)
+                self.assertEqual((root / "librespot-cdsp").read_text(), "old receiver\n")
+                self.assertEqual(
+                    (root / "dropins" / "cdsp-volume-sync.conf").read_text(), "old dropin\n"
+                )
+                self.assertFalse((root / "marker").exists())
+
+    def test_uninstall_removes_only_the_receiver_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self._previous_install(root)
+            (root / "marker").write_text("x\n", encoding="utf-8")
+            (root / "librespot-other").write_text("admin's\n", encoding="utf-8")
+            result = self._run(root, "--uninstall")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / "librespot-cdsp").exists())
+            self.assertFalse((root / "marker").exists())
+            self.assertEqual(
+                sorted(p.name for p in root.iterdir() if p.name.startswith("librespot")),
+                ["librespot-other"],
+            )
+            self.assertEqual(
+                [p.name for p in (root / "dropins").iterdir()], ["10-operator.conf"]
+            )
+            self.assertIn("restart raspotify.service", (root / "systemctl.log").read_text())
 
 
 def test_airplay_volume_mapping_endpoints_curve_and_mute() -> None:

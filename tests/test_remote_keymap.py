@@ -7,25 +7,12 @@ import copy
 import io
 import json
 import signal
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
-if "camilladsp" not in sys.modules:
-    camilladsp = types.ModuleType("camilladsp")
-    camilladsp.CamillaClient = object
-    sys.modules["camilladsp"] = camilladsp
-if "evdev" not in sys.modules:
-    evdev = types.ModuleType("evdev")
-    evdev.ecodes = types.SimpleNamespace(EV_KEY=1)
-    evdev.categorize = lambda event: event
-    evdev.list_devices = lambda: []
-    evdev.InputDevice = object
-    sys.modules["evdev"] = evdev
 
 import remote_keymap
 from remote_keymap import KeyDispatcher, KeymapError, parse_keymap

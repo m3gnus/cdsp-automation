@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
 
 
@@ -10,6 +11,27 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPOSITORY / "scripts"
 sys.path.insert(0, str(REPOSITORY))
 sys.path.insert(0, str(SCRIPTS_DIR))
+
+# The Pi-only runtime libraries are absent on development machines.  Stub
+# them once, before any test module imports a script that needs them; tests
+# that exercise them patch the attributes they use.
+if "camilladsp" not in sys.modules:
+    camilladsp = types.ModuleType("camilladsp")
+    camilladsp.CamillaClient = object
+    sys.modules["camilladsp"] = camilladsp
+if "evdev" not in sys.modules:
+    evdev = types.ModuleType("evdev")
+    evdev.ecodes = types.SimpleNamespace(EV_KEY=1)
+    evdev.categorize = lambda event: event
+    evdev.list_devices = lambda: []
+    evdev.InputDevice = object
+    sys.modules["evdev"] = evdev
+if "RPi.GPIO" not in sys.modules:
+    rpi = types.ModuleType("RPi")
+    gpio = types.ModuleType("RPi.GPIO")
+    rpi.GPIO = gpio
+    sys.modules["RPi"] = rpi
+    sys.modules["RPi.GPIO"] = gpio
 
 # speaker_profiles loads the site catalog at import time and rewrites its
 # built-in speakers from it.  Pin the lookup at a path that cannot exist,
@@ -44,6 +66,15 @@ def hermetic_source_volume_file(tmp_path, monkeypatch):
     import source_volume
 
     monkeypatch.setattr(source_volume, "STATE_PATH", tmp_path / "source-volume.json")
+
+
+@pytest.fixture(autouse=True)
+def hermetic_audio_control_lock(tmp_path, monkeypatch):
+    """Take the switcher's and the UI's audio-control lock under tmp_path."""
+    for name in ("source_switcher", "scripts.source_switcher", "web_ui", "scripts.web_ui"):
+        module = sys.modules.get(name)
+        if module is not None and hasattr(module, "AUDIO_CONTROL_LOCK_PATH"):
+            monkeypatch.setattr(module, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock")
 
 
 @pytest.fixture(autouse=True)

@@ -3,17 +3,10 @@
 from __future__ import annotations
 
 import json
-import sys
-import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-
-if "camilladsp" not in sys.modules:
-    camilladsp = types.ModuleType("camilladsp")
-    camilladsp.CamillaClient = object
-    sys.modules["camilladsp"] = camilladsp
 
 import audio_eq
 import cdsp_common

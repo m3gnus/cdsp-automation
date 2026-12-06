@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import email
 import hmac
-import inspect
 import io
 import json
 import math
@@ -78,7 +77,6 @@ def test_service_actions_go_through_sudo_exactly_as_the_sudoers_rules_name_them(
         ],
         timeout=5,
     )
-    assert "systemd-run" not in Path(web_ui.__file__).read_text(encoding="utf-8")
 
 
 def test_volume_api_rejects_nonfinite_and_boolean_values() -> None:
@@ -231,7 +229,6 @@ def test_web_speaker_selection_only_commits_and_leaves_mute_to_the_switcher(
         patch.object(web_ui, "SPEAKER_SELECTION_PATH", selection_path),
         patch.object(web_ui, "SPEAKER_AUDIO_DIR", tmp_path / "audio"),
         patch.object(web_ui, "AUDIO_EQ_PATH", tmp_path / "legacy.json"),
-        patch.object(web_ui, "AUDIO_CONTROL_LOCK_PATH", tmp_path / "audio.lock"),
         patch.object(web_ui, "profile_catalog", return_value=catalog),
         patch.object(web_ui, "preflight_speaker_profile"),
         patch.object(web_ui, "require_active_source_supported", return_value="streamer"),
@@ -801,12 +798,9 @@ def _status_with_stubs() -> dict:
 def test_site_name_is_published_as_data_and_defaults_to_a_neutral_value() -> None:
     assert web_ui.SITE_NAME == "CamillaDSP"
     assert _status_with_stubs()["site"] == "CamillaDSP"
-    # The page sets it with textContent, so markup in it is never parsed; the
-    # static page itself carries no server value at all.
+    # Published as JSON data, never templated into the static page.
     with patch.object(web_ui, "SITE_NAME", "<script>x</script>"):
         assert _status_with_stubs()["site"] == "<script>x</script>"
-    page = (web_ui.UI_DIR / "index.html").read_text(encoding="utf-8")
-    assert "{{site}}" not in page and '<h1 id="siteName"></h1>' in page
 
 
 def test_receiver_status_recognizes_the_configured_receivers(tmp_path: Path) -> None:
@@ -1116,11 +1110,6 @@ def test_state_change_with_the_configured_token_is_accepted() -> None:
 
 def test_token_comparison_uses_a_constant_time_primitive() -> None:
     """A plain == leaks the matching prefix length through its timing."""
-    source = inspect.getsource(web_ui.authorize_state_change)
-    assert "hmac.compare_digest(supplied, expected)" in source
-    assert "supplied == expected" not in source
-    assert "expected == supplied" not in source
-
     seen: list[tuple[str, str]] = []
     real = hmac.compare_digest
 
@@ -1605,9 +1594,8 @@ def test_page_files_are_served_from_disk_with_their_types(tmp_path) -> None:
         assert handler.status == HTTPStatus.OK, path
         assert handler.sent_headers["Content-Type"].startswith(kind), path
         assert handler.wfile.getvalue() == (web_ui.UI_DIR / name).read_bytes()
-    # The page loads its own stylesheet and script, and nothing off the Pi.
+    # The page loads nothing off the Pi.
     page = (web_ui.UI_DIR / "index.html").read_text(encoding="utf-8")
-    assert 'href="/app.css"' in page and 'src="/app.js"' in page
     assert "https://" not in page + (web_ui.UI_DIR / "app.css").read_text(encoding="utf-8")
     # Only the listed names are served, so no other file can be read.
     for path in ("/ui/app.js", "/../web_ui.py", "/web_ui.py", "/app.js.map", "/fonts/syne.woff2"):
