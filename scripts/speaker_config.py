@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from audio_eq import apply_audio_overlay, audio_state_lock
+from audio_eq import apply_audio_overlay
 from speaker_profiles import (
     BUILTIN_SPEAKERS,
     LEGACY_SPEAKER_ID,
@@ -308,7 +308,6 @@ def profile_catalog(
                 "available": True,
                 "legacy": True,
                 "installed": True,
-                "editable": False,
                 "reason": "",
             }
             continue
@@ -345,7 +344,6 @@ def profile_catalog(
                 "available": available,
                 "legacy": False,
                 "installed": True,
-                "editable": profile["crossover"] is not None or bool(operator_configs),
                 "operator_config": operator_configs or None,
                 "reason": reason,
                 "revision": profile["revision"],
@@ -365,7 +363,6 @@ def profile_catalog(
                 "available": False,
                 "legacy": False,
                 "installed": False,
-                "editable": True,
                 "reason": "DSP definition has not been installed",
             }
         except ValueError as exc:
@@ -375,7 +372,6 @@ def profile_catalog(
                 "available": False,
                 "legacy": False,
                 "installed": True,
-                "editable": False,
                 "reason": str(exc),
             }
     return result
@@ -698,86 +694,6 @@ def write_generated_config(
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     return path, digest
-
-
-def canonical_profile_document(profile: dict[str, Any]) -> dict[str, Any]:
-    """Compact on-disk form for a parametric profile (derived fields omitted)."""
-    if not profile.get("crossover"):
-        raise ValueError("only parametric crossover profiles have a canonical form")
-    return {
-        "version": profile["version"],
-        "id": profile["id"],
-        "label": profile["label"],
-        "description": profile["description"],
-        "enabled": profile["enabled"],
-        "revision": profile["revision"],
-        "supported_sources": list(profile["supported_sources"]),
-        "max_volume_db": profile["max_volume_db"],
-        "bypass_user_eq": profile["bypass_user_eq"],
-        "raw_measurement": profile["raw_measurement"],
-        "crossover": copy.deepcopy(profile["crossover"]),
-    }
-
-
-def save_profile(
-    profile_dir: Path,
-    profile_id: str,
-    data: dict[str, Any],
-    *,
-    expected_revision: int | None = None,
-) -> dict[str, Any]:
-    """Validate and atomically persist a parametric profile with CAS protection."""
-    selected = normalize_speaker_id(profile_id)
-    if selected == LEGACY_SPEAKER_ID:
-        raise ValueError(
-            "the legacy compatibility profile has no parametric definition"
-        )
-    payload = dict(_mapping(data, "speaker profile"))
-    if "crossover" not in payload:
-        raise ValueError("only parametric crossover profiles can be saved")
-    payload["id"] = selected
-    path = profile_dir / f"{selected}.yml"
-    with audio_state_lock(path):
-        current_revision = 0
-        try:
-            existing = normalize_profile(
-                load_yaml_mapping(path, f"speaker profile {selected}"),
-                expected_id=selected,
-            )
-            current_revision = existing["revision"]
-        except FileNotFoundError:
-            pass
-        if expected_revision is not None and (
-            isinstance(expected_revision, bool)
-            or not isinstance(expected_revision, int)
-        ):
-            raise ValueError("expected revision must be an integer")
-        if expected_revision is not None and expected_revision != current_revision:
-            raise ValueError("speaker profile changed elsewhere; reload before saving")
-        payload["revision"] = current_revision + 1
-        normalized = normalize_profile(payload, expected_id=selected)
-        document = canonical_profile_document(normalized)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                delete=False,
-            ) as handle:
-                yaml.safe_dump(document, handle, sort_keys=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-                os.fchmod(handle.fileno(), 0o644)
-                temporary = Path(handle.name)
-            temporary.replace(path)
-            temporary = None
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-    return normalized
 
 
 def prune_generated_configs(

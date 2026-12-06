@@ -10,7 +10,6 @@ pass through the full strict profile validation in speaker_config.
 
 from __future__ import annotations
 
-import cmath
 import copy
 import math
 from typing import Any
@@ -33,9 +32,6 @@ SLOPES: dict[str, tuple[str, int]] = {
     "LR48": ("LinkwitzRiley", 8),
 }
 DEFAULT_SLOPE = "LR24"
-PREVIEW_POINTS = 200
-PREVIEW_MIN_HZ = 10.0
-PREVIEW_MAX_HZ = 22000.0
 
 
 def _number(value: Any, label: str, lo: float, hi: float) -> float:
@@ -357,24 +353,12 @@ def expand_crossover_profile(raw: dict[str, Any]) -> dict[str, Any]:
     """Expand a crossover-based profile into the classic strict shape.
 
     The result still carries the ``crossover`` spec (and optional ``revision``)
-    for editor round-trips; speaker_config validates the generated fragment
-    exactly like a hand-authored one.
+    for editor round-trips; speaker_config strips any supplied derived fields
+    before calling this, rejects them unless they match the generated values,
+    and validates the generated fragment exactly like a hand-authored one.
     """
     if not isinstance(raw, dict):
         raise ValueError("speaker profile must be an object")
-    if "camilladsp" in raw:
-        raise ValueError(
-            "a speaker profile defines either crossover or camilladsp, not both"
-        )
-    derived_keys = (
-        "output_channels", "active_outputs", "muted_outputs", "output_roles",
-    )
-    overlap = [key for key in derived_keys if key in raw]
-    if overlap:
-        raise ValueError(
-            "crossover profiles derive these fields automatically: "
-            + ", ".join(overlap)
-        )
     raw_measurement = raw.get("raw_measurement") is True
     xo = normalize_crossover(raw.get("crossover"), raw_measurement=raw_measurement)
     profile_id = normalize_speaker_id(raw.get("id"))
@@ -386,78 +370,3 @@ def expand_crossover_profile(raw: dict[str, Any]) -> dict[str, Any]:
     )
     return expanded
 
-
-def _butterworth_poles(order: int) -> list[complex]:
-    return [
-        cmath.exp(1j * math.pi * (2 * k + order - 1) / (2 * order))
-        for k in range(1, order + 1)
-    ]
-
-
-def _edge_response(edge: dict[str, Any] | None, freq: float, *, highpass: bool) -> complex:
-    if edge is None:
-        return 1.0 + 0j
-    family, order = SLOPES[edge["slope"]]
-    sections = [order // 2, order // 2] if family == "LinkwitzRiley" else [order]
-    if family == "ButterworthFO":
-        sections = [1]
-    response = 1.0 + 0j
-    ratio = freq / float(edge["freq"])
-    for section_order in sections:
-        s = 1j * ratio
-        denominator = 1.0 + 0j
-        for pole in _butterworth_poles(section_order):
-            denominator *= s - pole
-        numerator = s ** section_order if highpass else 1.0 + 0j
-        response *= numerator / denominator
-    return response
-
-
-def way_response(way: dict[str, Any], freq: float) -> complex:
-    """Complex response of one way at freq, incl. trim, delay and polarity."""
-    response = _edge_response(way["highpass"], freq, highpass=True)
-    response *= _edge_response(way["lowpass"], freq, highpass=False)
-    response *= 10.0 ** (way["gain_db"] / 20.0)
-    if way["invert"]:
-        response = -response
-    if way["delay_ms"] > 0:
-        response *= cmath.exp(-2j * math.pi * freq * way["delay_ms"] / 1000.0)
-    return response
-
-
-def _to_db(magnitude: float) -> float:
-    return round(20.0 * math.log10(max(magnitude, 1e-9)), 2)
-
-
-def crossover_response(
-    xo: dict[str, Any], frequencies: list[float] | None = None
-) -> dict[str, Any]:
-    """Per-way and per-program summed magnitude curves for the editor preview."""
-    if frequencies is None:
-        ratio = PREVIEW_MAX_HZ / PREVIEW_MIN_HZ
-        frequencies = [
-            PREVIEW_MIN_HZ * ratio ** (i / (PREVIEW_POINTS - 1))
-            for i in range(PREVIEW_POINTS)
-        ]
-    ways_out = []
-    sums: dict[str, list[complex]] = {}
-    for way in xo["ways"]:
-        responses = [way_response(way, f) for f in frequencies]
-        ways_out.append(
-            {
-                "name": way["name"],
-                "source": way["source"],
-                "db": [_to_db(abs(r)) for r in responses],
-            }
-        )
-        totals = sums.setdefault(way["source"], [0j] * len(frequencies))
-        for i, r in enumerate(responses):
-            totals[i] += r
-    return {
-        "frequencies": [round(f, 2) for f in frequencies],
-        "ways": ways_out,
-        "sum": {
-            source: [_to_db(abs(r)) for r in totals]
-            for source, totals in sums.items()
-        },
-    }

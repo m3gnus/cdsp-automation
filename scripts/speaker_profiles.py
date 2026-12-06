@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
 import settings
 from audio_eq import (
@@ -256,15 +256,8 @@ def update_speaker_selection(
     *,
     expected_revision: int | None = None,
     allowed_ids: Iterable[str] = BUILTIN_SPEAKERS,
-    before_commit: Callable[[dict[str, Any]], None] | None = None,
-    force: bool = False,
 ) -> dict[str, Any]:
-    """Commit a selection change; ``force`` re-commits the same speaker.
-
-    A forced same-speaker commit bumps the revision so the switcher daemon
-    re-resolves and re-applies the profile — the transactional path for
-    "the active profile's crossover definition was edited".
-    """
+    """Commit a selection change; re-selecting the current speaker is a no-op."""
     selected = normalize_speaker_id(speaker_id)
     allowed = set(allowed_ids)
     if selected not in allowed:
@@ -278,15 +271,13 @@ def update_speaker_selection(
             raise ValueError("expected revision must be an integer")
         if expected_revision is not None and expected_revision != current["revision"]:
             raise ValueError("speaker selection changed elsewhere; reload before saving")
-        if selected == current["selected"] and not force:
+        if selected == current["selected"]:
             return current
         updated = {
             "version": SELECTION_VERSION,
             "revision": current["revision"] + 1,
             "selected": selected,
         }
-        if before_commit is not None:
-            before_commit(updated)
         atomic_write_json(path, updated)
         return updated
 

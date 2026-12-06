@@ -93,23 +93,12 @@ def test_concurrent_speaker_selection_compare_and_swap(tmp_path: Path) -> None:
     assert speaker_profiles.read_speaker_selection(path)["revision"] == 1
 
 
-def test_forced_selection_touch_and_status_revision_signal(tmp_path: Path) -> None:
+def test_reselection_is_noop_and_status_revision_signal(tmp_path: Path) -> None:
     selection_path = tmp_path / "speaker-selection.json"
     first = speaker_profiles.update_speaker_selection(selection_path, "partymeh")
     assert first["revision"] == 1
     unchanged = speaker_profiles.update_speaker_selection(selection_path, "partymeh")
     assert unchanged["revision"] == 1
-
-    commits: list[dict] = []
-    forced = speaker_profiles.update_speaker_selection(
-        selection_path,
-        "partymeh",
-        expected_revision=1,
-        force=True,
-        before_commit=commits.append,
-    )
-    assert forced["revision"] == 2
-    assert commits and commits[0]["selected"] == "partymeh"
 
     switcher = source_switcher
     status_path = tmp_path / "speaker-profile-status.json"
