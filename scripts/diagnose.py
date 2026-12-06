@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import settings
+from cdsp_common import SOURCES, iso226_capability, read_env_file, read_json_dict
 
 OK, WARN, FAIL, INFO = "ok", "warn", "fail", "info"
 MARKS = {OK: "✔", WARN: "!", FAIL: "✘", INFO: "·"}
@@ -43,7 +44,6 @@ SERVICES = {
     "shairport-sync.service": False,
     "raspotify.service": False,
 }
-SOURCES = ("streamer", "gadget", "toslink", "analog")
 REQUIRED_SOURCES = ("streamer", "gadget", "toslink")
 NUMERIC_ENV_KEYS = (
     "CDSP_PORT",
@@ -91,25 +91,6 @@ def run(command: list[str], timeout: float = 10.0) -> subprocess.CompletedProces
         return subprocess.CompletedProcess(command, 127, "", f"{command[0]}: not found")
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(command, 124, "", f"timed out after {timeout:g}s")
-
-
-def read_env_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        key, separator, value = line.partition("=")
-        if separator:
-            values[key.strip()] = value.strip()
-    return values
-
-
-def read_json(path: Path) -> dict[str, Any] | None:
-    try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
 
 
 # ------------------------------------------------------------------- checks
@@ -402,7 +383,7 @@ def check_configs(live: dict[str, Any], env: dict[str, str]) -> list[Check]:
         checks.append(
             Check("Configs", "Running config", OK if valid else FAIL, f"{Path(config_file).name}: {detail}")
         )
-    status = read_json(settings.SPEAKER_STATUS_PATH)
+    status = read_json_dict(settings.SPEAKER_STATUS_PATH)
     if status is None:
         checks.append(
             Check("Configs", "Last transition", WARN, "the switcher has not published a status")
@@ -484,7 +465,7 @@ def check_motu(env: dict[str, str]) -> list[Check]:
         )
     else:
         checks.append(Check("MOTU", "Network", WARN, "MOTU_WS_URL is not set"))
-    status = read_json(settings.MOTU_VOLUME_STATUS_PATH)
+    status = read_json_dict(settings.MOTU_VOLUME_STATUS_PATH)
     if status is None:
         checks.append(
             Check("MOTU", "Switcher connection", WARN, "the switcher has not published MOTU status")
@@ -544,13 +525,13 @@ def check_remote(env: dict[str, str]) -> list[Check]:
 
 def check_state_files() -> list[Check]:
     checks = []
-    receipt = read_json(settings.ISO226_CAPABILITY_PATH)
+    _receipt, installed = iso226_capability(settings.ISO226_CAPABILITY_PATH)
     checks.append(
         Check(
             "State",
             "ISO 226 engine",
-            OK if receipt and receipt.get("engine") == "Iso226" else INFO,
-            "installed" if receipt and receipt.get("engine") == "Iso226" else "not installed (optional)",
+            OK if installed else INFO,
+            "installed" if installed else "not installed (optional)",
         )
     )
     import source_volume

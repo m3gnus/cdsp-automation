@@ -52,6 +52,8 @@ def test_speaker_config_compiler_enforces_output_contract_and_eq_order(
     )
     assert path == second_path and digest == second_digest
     assert path.is_file()
+    # CamillaDSP (the install user) must be able to read what root compiled.
+    assert path.stat().st_mode & 0o777 == 0o644
 
 
 def test_measurement_profile_bypasses_user_eq_and_invalid_routes_fail() -> None:

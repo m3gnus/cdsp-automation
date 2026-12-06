@@ -49,7 +49,7 @@ import time
 from typing import Any
 
 import settings
-from audio_eq import atomic_write_json
+from cdsp_common import atomic_write_json, read_json_dict
 
 
 # RFC 6455 binary frame opcode (websocket.ABNF.OPCODE_BINARY).
@@ -253,11 +253,8 @@ def unknown_status(reason: str) -> dict[str, Any]:
 
 def read_status() -> dict[str, Any]:
     """The switcher's last published status, or an unknown one."""
-    try:
-        status = json.loads(STATUS_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return unknown_status("the source switcher has not reported the MOTU")
-    if not isinstance(status, dict):
+    status = read_json_dict(STATUS_PATH)
+    if status is None:
         return unknown_status("the source switcher has not reported the MOTU")
     return status
 

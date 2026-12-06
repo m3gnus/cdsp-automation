@@ -14,7 +14,6 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -24,6 +23,7 @@ try:
 except ImportError:  # Mapping/unit tests do not need the network client.
     CamillaClient = None
 
+from cdsp_common import atomic_write_json, atomic_write_text
 from settings import (
     AIRPLAY_ACTIVE_PATH,
     AIRPLAY_VOLUME_SOCKET_PATH,
@@ -131,23 +131,10 @@ def map_camilla_to_spotify(
 
 def write_status(payload: dict) -> None:
     """Best-effort atomic status for the control UI."""
-    temporary: Path | None = None
     try:
-        STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=STATUS_PATH.parent, delete=False
-        ) as handle:
-            json.dump(payload, handle)
-            handle.write("\n")
-            temporary = Path(handle.name)
-        temporary.chmod(0o644)
-        temporary.replace(STATUS_PATH)
-        temporary = None
+        atomic_write_json(STATUS_PATH, payload)
     except OSError:
         pass
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def set_mapped_volume(
@@ -275,20 +262,7 @@ def notify_airplay_session(active: bool) -> None:
 
 
 def _write_playback_state(value: str) -> None:
-    AIRPLAY_ACTIVE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=AIRPLAY_ACTIVE_PATH.parent,
-        prefix=f".{AIRPLAY_ACTIVE_PATH.name}.",
-        delete=False,
-    ) as handle:
-        handle.write(value + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-        temporary = Path(handle.name)
-    temporary.chmod(0o644)
-    temporary.replace(AIRPLAY_ACTIVE_PATH)
+    atomic_write_text(AIRPLAY_ACTIVE_PATH, value + "\n")
 
 
 def _lms_request(player: str, terms: list[object]) -> dict:

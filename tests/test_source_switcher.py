@@ -632,7 +632,7 @@ def test_missing_iso226_capability_reports_bypass_when_config_is_already_safe() 
     statuses: list[dict] = []
 
     with (
-        patch.object(switcher, "iso226_capability_available", return_value=False),
+        patch.object(switcher, "iso226_capability", return_value=({}, False)),
         patch.object(switcher, "_write_audio_eq_status", side_effect=statuses.append),
     ):
         switcher.ensure_audio_eq(
@@ -2565,7 +2565,7 @@ def test_switcher_loop_stops_reloading_two_ready_but_silent_sources(
         patch.object(switcher, "validate_configs"),
         patch.object(switcher, "require_selected_profile_available"),
         patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_manual_source", return_value=None),
+        patch.object(switcher, "read_source_override", return_value=None),
         patch.object(
             switcher,
             "current_speaker_selection",
@@ -2665,7 +2665,7 @@ def test_switcher_loop_leaves_a_stopped_toslink_for_a_ready_streamer(
         patch.object(switcher, "validate_configs"),
         patch.object(switcher, "require_selected_profile_available"),
         patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_manual_source", return_value=None),
+        patch.object(switcher, "read_source_override", return_value=None),
         patch.object(
             switcher,
             "current_speaker_selection",
@@ -2753,7 +2753,7 @@ def test_switcher_loop_feeds_arbitration_the_measured_interval(
         patch.object(switcher, "validate_configs"),
         patch.object(switcher, "require_selected_profile_available"),
         patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_manual_source", return_value=None),
+        patch.object(switcher, "read_source_override", return_value=None),
         patch.object(
             switcher,
             "current_speaker_selection",
@@ -2839,7 +2839,7 @@ def test_a_boot_that_needed_recovery_restores_the_listeners_mute_state(
         patch.object(switcher, "validate_configs"),
         patch.object(switcher, "require_selected_profile_available"),
         patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_manual_source", return_value=None),
+        patch.object(switcher, "read_source_override", return_value=None),
         patch.object(
             switcher,
             "current_speaker_selection",
@@ -3111,7 +3111,7 @@ def run_fault_loop(
         ),
         patch.object(switcher, "require_selected_profile_available"),
         patch.object(switcher, "ensure_current_speaker_audio_eq"),
-        patch.object(switcher, "read_manual_source", return_value=None),
+        patch.object(switcher, "read_source_override", return_value=None),
         patch.object(
             switcher,
             "current_speaker_selection",

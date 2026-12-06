@@ -9,15 +9,16 @@ import math
 import os
 import shutil
 import string
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from audio_eq import apply_audio_overlay
+from cdsp_common import SOURCES, atomic_write_text
 from speaker_profiles import (
     BUILTIN_SPEAKERS,
+    DEFAULT_SPEAKER_ID,
     LEGACY_SPEAKER_ID,
     OPERATOR_CONFIG_SPEAKERS,
     normalize_speaker_id,
@@ -27,7 +28,6 @@ from speaker_xo import expand_crossover_profile
 
 
 PROFILE_VERSION = 1
-SOURCE_IDS = {"streamer", "gadget", "toslink", "analog"}
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
@@ -135,7 +135,7 @@ def normalize_profile(raw: Any, *, expected_id: str | None = None) -> dict[str, 
         if not isinstance(value, str):
             raise ValueError("supported source ids must be strings")
         source = value.strip().lower()
-        if source not in SOURCE_IDS:
+        if source not in SOURCES:
             raise ValueError(f"unsupported source id: {source}")
         if source not in supported_sources:
             supported_sources.append(source)
@@ -290,6 +290,48 @@ def load_profile(profile_dir: Path, profile_id: str) -> dict[str, Any]:
     return normalize_profile(
         load_yaml_mapping(path, f"speaker profile {selected}"), expected_id=selected
     )
+
+
+def source_availability(
+    selected: str,
+    *,
+    config_dir: Path,
+    source_base_dir: Path,
+    profile_dir: Path,
+    default_speaker_id: str = DEFAULT_SPEAKER_ID,
+) -> dict[str, dict[str, Any]]:
+    """Which sources ``selected`` can play: {source: {"path", "exists"}}.
+
+    The one copy of this rule, so the control UI and the HID remote offer the
+    same sources.  The default speaker plays the full configs in config_dir;
+    a profile needs to be available, to declare the source, and to have its
+    operator config or source base on disk.
+    """
+    if selected == default_speaker_id:
+        paths = {source: config_dir / f"{source}.yml" for source in SOURCES}
+        return {
+            source: {"path": str(path), "exists": path.is_file()}
+            for source, path in paths.items()
+        }
+    profile = profile_catalog(profile_dir, source_base_dir, config_dir).get(selected, {})
+    supported = set(profile.get("supported_sources") or [])
+    profile_ready = bool(profile.get("available"))
+    operator_configs = operator_configs_for_speaker(selected)
+    paths = {
+        source: (
+            config_dir / operator_configs[source]
+            if source in operator_configs
+            else source_base_dir / f"{source}.yml"
+        )
+        for source in SOURCES
+    }
+    return {
+        source: {
+            "path": str(path),
+            "exists": bool(profile_ready and source in supported and path.is_file()),
+        }
+        for source, path in paths.items()
+    }
 
 
 def profile_catalog(
@@ -633,7 +675,7 @@ def identify_managed_config(
     if not isinstance(current, str) or not current:
         return None
     current_absolute = os.path.abspath(current)
-    for source in SOURCE_IDS:
+    for source in SOURCES:
         if current_absolute == os.path.abspath(config_dir / f"{source}.yml"):
             return source, default_speaker_id
     for speaker_id in OPERATOR_CONFIG_SPEAKERS:
@@ -649,7 +691,7 @@ def identify_managed_config(
     parts = path.stem.split("--", 1)
     if (
         len(parts) != 2
-        or parts[0] not in SOURCE_IDS
+        or parts[0] not in SOURCES
         or parts[1] not in BUILTIN_SPEAKERS
         or parts[1] == default_speaker_id
     ):
@@ -679,20 +721,9 @@ def write_generated_config(
         if config_digest(existing) != digest:
             raise ValueError(f"generated config integrity mismatch: {path}")
         return path, digest
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=directory, prefix=f".{path.name}.", delete=False
-        ) as handle:
-            yaml.safe_dump(config, handle, sort_keys=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temporary = Path(handle.name)
-        temporary.replace(path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    # World-readable like every other config: CamillaDSP runs as the install
+    # user, while the root control UI may be the one that compiled it.
+    atomic_write_text(path, yaml.safe_dump(config, sort_keys=False), 0o644)
     return path, digest
 
 

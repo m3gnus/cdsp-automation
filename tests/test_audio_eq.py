@@ -10,6 +10,7 @@ import types
 from pathlib import Path
 
 import audio_eq
+import cdsp_common
 import speaker_profiles
 
 
@@ -36,9 +37,9 @@ LOCK_CREATOR = """
 import sys
 from pathlib import Path
 
-import audio_eq
+import cdsp_common
 
-with audio_eq.exclusive_file_lock(Path(sys.argv[1])):
+with cdsp_common.exclusive_file_lock(Path(sys.argv[1])):
     pass
 """
 
@@ -212,7 +213,7 @@ def test_audio_overlay_removes_legacy_loudness_and_tone_filters() -> None:
 
 def test_remote_tone_updates_persistent_overlay_atomically(tmp_path: Path) -> None:
     state_path = tmp_path / "audio-eq.json"
-    audio_eq.atomic_write_json(state_path, audio_eq.default_audio_state())
+    cdsp_common.atomic_write_json(state_path, audio_eq.default_audio_state())
     first = audio_eq.update_tone_band(state_path, "low", 0.5)
     second = audio_eq.update_tone_band(state_path, "high", -1.0)
     assert first["revision"] == 1
@@ -456,7 +457,7 @@ def test_shared_locks_stay_usable_whichever_process_creates_them(
         control_path,
     ):
         mode = stat.S_IMODE(lock.stat().st_mode)
-        assert mode == audio_eq.LOCK_FILE_MODE
+        assert mode == cdsp_common.LOCK_FILE_MODE
         assert mode & stat.S_IRWXG == stat.S_IRGRP | stat.S_IWGRP
 
     # This process created it; another process must still be able to take it.
@@ -467,7 +468,7 @@ def test_shared_locks_stay_usable_whichever_process_creates_them(
     # And the reverse order: another process created it first.
     foreign_lock = tmp_path / "speaker-audio" / "created-elsewhere.json.lock"
     _run_probe(LOCK_CREATOR, foreign_lock)
-    assert stat.S_IMODE(foreign_lock.stat().st_mode) == audio_eq.LOCK_FILE_MODE
-    with audio_eq.exclusive_file_lock(foreign_lock):
+    assert stat.S_IMODE(foreign_lock.stat().st_mode) == cdsp_common.LOCK_FILE_MODE
+    with cdsp_common.exclusive_file_lock(foreign_lock):
         assert _run_probe(LOCK_PROBE, foreign_lock) == "busy"
     assert _run_probe(LOCK_PROBE, foreign_lock) == "free"

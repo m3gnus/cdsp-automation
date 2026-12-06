@@ -735,10 +735,12 @@ def test_airplay_notify_callback_starts_without_deployment_helpers(
     tmp_path: Path,
 ) -> None:
     """The /usr/local callback copy must not import daemon-only modules: only
-    settings.py is installed beside it for start-up."""
+    the stdlib-only settings.py and cdsp_common.py are installed beside it for
+    start-up."""
     callback = tmp_path / "airplay_volume_bridge.py"
     callback.write_bytes(SCRIPT.read_bytes())
-    (tmp_path / "settings.py").write_bytes((SCRIPT.parent / "settings.py").read_bytes())
+    for helper in ("settings.py", "cdsp_common.py"):
+        (tmp_path / helper).write_bytes((SCRIPT.parent / helper).read_bytes())
     result = subprocess.run(
         [sys.executable, str(callback)],
         cwd=tmp_path,
