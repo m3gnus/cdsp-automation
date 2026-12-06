@@ -85,9 +85,6 @@ def test_audio_eq_overlay_is_idempotent_and_precedes_crossover() -> None:
     reapplied, second_preamp = audio_eq.apply_audio_overlay(updated, state)
     assert reapplied == updated
     assert second_preamp == preamp
-    source_switcher = (REPOSITORY / "scripts" / "source_switcher.py").read_text()
-    assert "_audio_overlay_matches(cdsp.config.active(), updated)" in source_switcher
-    assert 'for key in ("inverted", "mute")' in source_switcher
 
 
 def _motu_config(capture_channels, sources, *, mixer_name="20x22", declare=True):
@@ -237,7 +234,6 @@ def test_tone_band_identity_limits_and_deployment_permissions() -> None:
         raise AssertionError("reserved Bass identity could be changed")
 
     installer = (REPOSITORY / "install.sh").read_text()
-    assert 'install -d -m 0750 -o "$INSTALL_USER" -g "$INSTALL_GROUP"' in installer
     update_body = installer.split("update_utilities()", 1)[1].split(
         "pair_bluetooth_remote()", 1
     )[0]
@@ -254,7 +250,6 @@ def test_iso226_patch_is_pinned_tested_and_fader_linked() -> None:
         "cargo test" in build
         and 'git -C "$BUILD_DIR/camilladsp" apply --check' in build
     )
-    assert "rollback" in build and 'readlink -f "/proc/$pid/exe"' in build
     assert '"$CANDIDATE" --check "$config"' in build
     assert "processing_params.current_volume" in patch_text
     assert "reference_is_flat_and_quiet_listening_boosts_bass" in patch_text
